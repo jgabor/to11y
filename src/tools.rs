@@ -1534,25 +1534,29 @@ mod tests {
         let dir = crate::testing::TempDir::new("tools-claude-saved-alias");
         let utilization: Value =
             serde_json::from_str(include_str!("../tests/fixtures/claude-code.json")).unwrap();
-        let settings = json!({
-            "oauthAccount": {"accountUuid": "acct-1"},
-            "cachedUsageUtilization": {
-                "fetchedAtMs": (NOW - 60) * 1000,
-                "accountUuid": "acct-1",
-                "utilization": utilization,
-            },
-        });
+        let settings = |age_secs: i64| {
+            json!({
+                "oauthAccount": {"accountUuid": "acct-1"},
+                "cachedUsageUtilization": {
+                    "fetchedAtMs": (NOW - age_secs) * 1000,
+                    "accountUuid": "acct-1",
+                    "utilization": utilization,
+                },
+            })
+            .to_string()
+        };
         dir.write(
             "home/.claude/.credentials.json",
             r#"{"claudeAiOauth":{"accessToken":"secret-tok","subscriptionType":"max"}}"#,
         );
-        dir.write("home/.claude/.claude.json", &settings.to_string());
-        dir.write("home/.claude.json", &settings.to_string());
+        dir.write("home/.claude/.claude.json", &settings(60));
+        dir.write("home/.claude.json", &settings(180));
         let default_claude = dir.path().join("home/.claude");
 
         // Case 1: CLAUDE_CONFIG_DIR=$HOME/.claude reads ~/.claude/.claude.json.
         let tools_dir = Tools::new(Env {
             home: Some(dir.path().join("home")),
+            xdg_cache_home: Some(dir.path().join("cache1")),
             claude_config_dir: Some(default_claude.clone()),
             now: Some(NOW),
             ..Env::default()
@@ -1569,6 +1573,7 @@ mod tests {
         // Case 2: TO11Y_PROFILES alias of ~/.claude reads ~/.claude.json.
         let tools_alias = Tools::new(Env {
             home: Some(dir.path().join("home")),
+            xdg_cache_home: Some(dir.path().join("cache2")),
             profiles: Some(format!("claude-code:personal={}", default_claude.display())),
             now: Some(NOW),
             ..Env::default()
@@ -1580,6 +1585,6 @@ mod tests {
         );
         assert!(!error, "{out}");
         assert_eq!(out["profile"], "personal");
-        assert_eq!(out["saved_copy"]["age"], "1m");
+        assert_eq!(out["saved_copy"]["age"], "3m");
     }
 }

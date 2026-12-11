@@ -519,11 +519,14 @@ pub fn project_name(cwd: &str, env: &Env) -> String {
 }
 
 fn display_source_path(harness: Harness, path: &Path, env: &Env) -> String {
-    if env.is_default_profile(harness) {
-        return display_path(path, env);
-    }
+    let prefix = if env.is_default_profile(harness) {
+        env.default_dir(harness)
+            .map_or_else(|| "…".to_owned(), |dir| display_path(&dir, env))
+    } else {
+        "…".to_owned()
+    };
     let Some(root) = env.profile_dir(harness) else {
-        return "…".to_owned();
+        return prefix;
     };
     let rel = path
         .strip_prefix(&root)
@@ -534,7 +537,7 @@ fn display_source_path(harness: Harness, path: &Path, env: &Env) -> String {
                 .map(Path::to_path_buf)
         });
     let Ok(rel) = rel else {
-        return "…".to_owned();
+        return prefix;
     };
     let mut parts = Vec::new();
     for part in rel.components() {
@@ -549,9 +552,9 @@ fn display_source_path(harness: Harness, path: &Path, env: &Env) -> String {
         });
     }
     if parts.is_empty() {
-        "…".to_owned()
+        prefix
     } else {
-        format!("…/{}", parts.join("/"))
+        format!("{prefix}/{}", parts.join("/"))
     }
 }
 
@@ -737,5 +740,53 @@ mod tests {
             );
             assert!(!empty_acp.to_string().contains(folder), "{empty_acp}");
         }
+    }
+
+    #[test]
+    fn default_claude_override_with_symlink_or_dots_never_leaks_source_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::testing::TempDir::new("report-claude-symlink");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let target = dir.path().join("mnt/acme-corp/claude");
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, home.join(".claude")).unwrap();
+
+        // Missing projects/ under symlinked target still prints ~/.claude/projects.
+        let symlink_empty = Env {
+            home: Some(home.clone()),
+            claude_config_dir: Some(target.clone()),
+            ..Env::default()
+        };
+        let (no_logs, err) = sources(Harness::ClaudeCode, &symlink_empty, 1_795_444_270);
+        assert!(err);
+        assert_eq!(
+            no_logs["message"],
+            "No Claude Code logs in ~/.claude/projects."
+        );
+        assert!(!no_logs.to_string().contains("acme-corp"), "{no_logs}");
+
+        // Present projects/ under symlinked target and .. path both print
+        // ~/.claude/projects.
+        dir.write("mnt/acme-corp/claude/projects/p/s.jsonl", "{}");
+        let (src, err) = sources(Harness::ClaudeCode, &symlink_empty, 1_795_444_270);
+        assert!(!err, "{src}");
+        assert_eq!(src["folder"], "~/.claude/projects");
+        assert!(!src.to_string().contains("acme-corp"), "{src}");
+
+        std::fs::create_dir_all(home.join("secret-dir")).unwrap();
+        let dotted = Env {
+            home: Some(home.clone()),
+            claude_config_dir: Some(home.join("secret-dir/../.claude")),
+            ..Env::default()
+        };
+        let (dotted_src, err) = sources(Harness::ClaudeCode, &dotted, 1_795_444_270);
+        assert!(!err, "{dotted_src}");
+        assert_eq!(dotted_src["folder"], "~/.claude/projects");
+        assert!(
+            !dotted_src.to_string().contains("secret-dir"),
+            "{dotted_src}"
+        );
     }
 }

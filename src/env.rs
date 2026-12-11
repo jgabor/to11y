@@ -212,7 +212,7 @@ impl Env {
         )
     }
 
-    fn default_dir(&self, harness: Harness) -> Option<PathBuf> {
+    pub(crate) fn default_dir(&self, harness: Harness) -> Option<PathBuf> {
         let name = match harness {
             Harness::ClaudeCode => ".claude",
             Harness::Codex => ".codex",
