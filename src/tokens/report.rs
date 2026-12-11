@@ -753,7 +753,8 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         symlink(&target, home.join(".claude")).unwrap();
 
-        // Missing projects/ under symlinked target still prints ~/.claude/projects.
+        // Missing projects/ under symlinked target still shows
+        // ~/.claude/projects.
         let symlink_empty = Env {
             home: Some(home.clone()),
             claude_config_dir: Some(target.clone()),
