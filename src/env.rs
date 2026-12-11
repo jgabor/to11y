@@ -154,7 +154,7 @@ impl Env {
     pub fn antigravity_isolated(&self) -> bool {
         self.gemini_home.as_ref().is_some_and(|dir| {
             self.in_home(".gemini")
-                .is_none_or(|default| !dir.components().eq(default.components()))
+                .is_none_or(|default| normalize_path(dir) != normalize_path(&default))
         })
     }
 
@@ -182,17 +182,26 @@ impl Env {
         }
     }
 
+    /// Whether `harness` uses its default home directory (or has no folder).
+    pub fn is_default_profile(&self, harness: Harness) -> bool {
+        let Some(path) = self.profile_dir(harness) else {
+            return true;
+        };
+        self.default_dir(harness)
+            .is_some_and(|default| normalize_path(&path) == normalize_path(&default))
+    }
+
     /// A privacy-safe cache key for `harness`. Default directories use the
     /// plain harness name; non-default overrides add an FNV-1a hash of the
-    /// directory path so accounts never share a cache file.
+    /// normalized directory path so accounts never share a cache file.
     pub fn cache_key(&self, harness: Harness) -> String {
         let Some(path) = self.profile_dir(harness) else {
             return harness.name().to_owned();
         };
-        let normalized: PathBuf = path.components().collect();
+        let normalized = normalize_path(&path);
         if self
             .default_dir(harness)
-            .is_some_and(|default| normalized.components().eq(default.components()))
+            .is_some_and(|default| normalized == normalize_path(&default))
         {
             return harness.name().to_owned();
         }
@@ -237,6 +246,56 @@ impl Env {
                     .metadata()
                     .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
             })
+    }
+}
+
+/// Normalizes `path` by canonicalizing existing paths (or the deepest
+/// existing ancestor after resolving `.` and `..` lexically) so symlinks
+/// and relative segments match across profiles and cache keys.
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let lexical = lexical_normalize(path);
+    let mut tail = Vec::new();
+    let mut current = lexical.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(current) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let (Some(name), Some(parent)) = (current.file_name(), current.parent()) else {
+            break;
+        };
+        tail.push(name);
+        current = parent;
+    }
+    lexical
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
     }
 }
 
@@ -418,6 +477,78 @@ mod tests {
         assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn symlinks_and_parent_segments_normalize_for_cache_and_isolation() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::testing::TempDir::new("env-normalize");
+        dir.write("real/codex/auth.json", "{}");
+        dir.write("real/gemini/antigravity-cli/x", "");
+        let link_codex = dir.path().join("link-codex");
+        symlink(dir.path().join("real/codex"), &link_codex).unwrap();
+        let home_gemini = dir.path().join("home/.gemini");
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        symlink(dir.path().join("real/gemini"), &home_gemini).unwrap();
+
+        let canonical_codex = Env {
+            home: Some(dir.path().join("home")),
+            codex_home: Some(dir.path().join("real/codex")),
+            ..Env::default()
+        };
+        let symlinked_codex = Env {
+            home: Some(dir.path().join("home")),
+            codex_home: Some(link_codex.clone()),
+            ..Env::default()
+        };
+        let dotted_codex = Env {
+            home: Some(dir.path().join("home")),
+            codex_home: Some(dir.path().join("real/sub/../codex")),
+            ..Env::default()
+        };
+        let non_existent_dotted = Env {
+            home: Some(dir.path().join("home")),
+            codex_home: Some(link_codex.join("sub/../missing")),
+            ..Env::default()
+        };
+        let non_existent_clean = Env {
+            home: Some(dir.path().join("home")),
+            codex_home: Some(dir.path().join("real/codex/missing")),
+            ..Env::default()
+        };
+        assert_eq!(
+            canonical_codex.cache_key(Harness::Codex),
+            symlinked_codex.cache_key(Harness::Codex)
+        );
+        assert_eq!(
+            canonical_codex.cache_key(Harness::Codex),
+            dotted_codex.cache_key(Harness::Codex)
+        );
+        assert_eq!(
+            non_existent_dotted.cache_key(Harness::Codex),
+            non_existent_clean.cache_key(Harness::Codex)
+        );
+
+        let symlinked_gemini = Env {
+            home: Some(dir.path().join("home")),
+            gemini_home: Some(dir.path().join("real/gemini")),
+            ..Env::default()
+        };
+        let dotted_gemini = Env {
+            home: Some(dir.path().join("home")),
+            gemini_home: Some(dir.path().join("home/.gemini/sub/..")),
+            ..Env::default()
+        };
+        assert!(!symlinked_gemini.antigravity_isolated());
+        assert!(!dotted_gemini.antigravity_isolated());
+        assert!(symlinked_gemini.is_default_profile(Harness::Antigravity));
+        assert!(dotted_gemini.is_default_profile(Harness::Antigravity));
+        assert_eq!(
+            symlinked_gemini.cache_key(Harness::Antigravity),
+            "antigravity"
+        );
+        assert_eq!(dotted_gemini.cache_key(Harness::Antigravity), "antigravity");
     }
 
     #[test]

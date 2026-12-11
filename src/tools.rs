@@ -1528,4 +1528,58 @@ mod tests {
         assert!(!error, "{iso}");
         assert_eq!(iso["renewal"], "Using antigravity renews it.");
     }
+
+    #[test]
+    fn claude_saved_reading_works_with_default_dir_override_and_profile_alias() {
+        let dir = crate::testing::TempDir::new("tools-claude-saved-alias");
+        let utilization: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/claude-code.json")).unwrap();
+        let settings = json!({
+            "oauthAccount": {"accountUuid": "acct-1"},
+            "cachedUsageUtilization": {
+                "fetchedAtMs": (NOW - 60) * 1000,
+                "accountUuid": "acct-1",
+                "utilization": utilization,
+            },
+        });
+        dir.write(
+            "home/.claude/.credentials.json",
+            r#"{"claudeAiOauth":{"accessToken":"secret-tok","subscriptionType":"max"}}"#,
+        );
+        dir.write("home/.claude/.claude.json", &settings.to_string());
+        dir.write("home/.claude.json", &settings.to_string());
+        let default_claude = dir.path().join("home/.claude");
+
+        // Case 1: CLAUDE_CONFIG_DIR=$HOME/.claude reads ~/.claude/.claude.json.
+        let tools_dir = Tools::new(Env {
+            home: Some(dir.path().join("home")),
+            claude_config_dir: Some(default_claude.clone()),
+            now: Some(NOW),
+            ..Env::default()
+        });
+        let (out, error) = call(
+            &tools_dir,
+            "usage_limits",
+            json!({"harness": "claude-code"}),
+        );
+        assert!(!error, "{out}");
+        assert_eq!(out["saved_copy"]["age"], "1m");
+        assert!(out.get("profile").is_none(), "{out}");
+
+        // Case 2: TO11Y_PROFILES alias of ~/.claude reads ~/.claude.json.
+        let tools_alias = Tools::new(Env {
+            home: Some(dir.path().join("home")),
+            profiles: Some(format!("claude-code:personal={}", default_claude.display())),
+            now: Some(NOW),
+            ..Env::default()
+        });
+        let (out, error) = call(
+            &tools_alias,
+            "usage_limits",
+            json!({"harness": "claude-code", "profile": "personal"}),
+        );
+        assert!(!error, "{out}");
+        assert_eq!(out["profile"], "personal");
+        assert_eq!(out["saved_copy"]["age"], "1m");
+    }
 }

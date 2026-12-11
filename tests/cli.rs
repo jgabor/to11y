@@ -366,6 +366,7 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
         .own_fixtures()
         .with_logs("planted-session-claude");
     let work_dir = sandbox.root().join("secret-work-claude-dir");
+    let empty_codex_dir = sandbox.root().join("srv/secret-codex-empty");
     sandbox.write(
         "secret-work-claude-dir/.credentials.json",
         r#"{"claudeAiOauth":{"accessToken":"secret-work-tok","subscriptionType":"pro"}}"#,
@@ -388,7 +389,11 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
     );
     let sandbox = sandbox.env(
         "TO11Y_PROFILES",
-        format!("claude-code:work={}", work_dir.display()),
+        format!(
+            "claude-code:work={},codex:empty={}",
+            work_dir.display(),
+            empty_codex_dir.display()
+        ),
     );
 
     let default_limits = json_line(&run(
@@ -413,7 +418,7 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
 
     let all_limits = json_line(&run(&sandbox, &["usage_limits_all_harnesses"]));
     let rows = all_limits["harnesses"].as_array().unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     assert_eq!(
         (rows[0]["harness"].as_str(), rows[0]["profile"].as_str()),
         (Some("claude-code"), Some("default"))
@@ -424,7 +429,11 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
     );
     assert_eq!(rows[0]["scopes"][0]["used_percent"], 6);
     assert_eq!(rows[1]["scopes"][0]["used_percent"], 77);
-    assert!(rows[2].get("profile").is_none());
+    assert_eq!(rows[2]["harness"], "codex");
+    assert_eq!(rows[2]["profile"], "default");
+    assert_eq!(rows[3]["harness"], "codex");
+    assert_eq!(rows[3]["profile"], "empty");
+    assert!(rows[4].get("profile").is_none());
 
     let default_tokens = json_line(&run(
         &sandbox,
@@ -446,6 +455,77 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
             "work",
         ],
     ));
+    let work_sources = json_line(&run(
+        &sandbox,
+        &[
+            "token_usage_sources",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "work",
+        ],
+    ));
+    assert_eq!(work_sources["profile"], "work");
+    assert_eq!(work_sources["folder"], "…/projects");
+    let work_limit_windows = json_line(&run(
+        &sandbox,
+        &[
+            "token_usage_limit_windows",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "work",
+        ],
+    ));
+    assert_eq!(work_limit_windows["profile"], "work");
+    let work_login = json_line(&run(
+        &sandbox,
+        &[
+            "usage_login_status",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "work",
+        ],
+    ));
+    assert_eq!(work_login["profile"], "work");
+    assert_eq!(work_login["signed_in"], true);
+
+    let empty_codex_sources = run(
+        &sandbox,
+        &[
+            "token_usage_sources",
+            "--harness",
+            "codex",
+            "--profile",
+            "empty",
+        ],
+    );
+    assert_eq!(empty_codex_sources.status.code(), Some(1));
+    let empty_codex_sources_json = json_line(&empty_codex_sources);
+    assert_eq!(empty_codex_sources_json["unavailable"], "no_logs");
+    assert_eq!(
+        empty_codex_sources_json["message"],
+        "No Codex logs in …/sessions."
+    );
+    let empty_codex_recent = run(
+        &sandbox,
+        &[
+            "token_usage_recent",
+            "--harness",
+            "codex",
+            "--profile",
+            "empty",
+        ],
+    );
+    assert_eq!(empty_codex_recent.status.code(), Some(1));
+    let empty_codex_recent_json = json_line(&empty_codex_recent);
+    assert_eq!(empty_codex_recent_json["unavailable"], "no_logs");
+    assert_eq!(
+        empty_codex_recent_json["message"],
+        "No Codex logs in …/sessions."
+    );
+
     assert_eq!(default_tokens["profile"], "default");
     assert_eq!(work_tokens["profile"], "work");
     assert_eq!(default_tokens["tokens"]["total"], 256_974);
@@ -453,7 +533,7 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
 
     let all_tokens = json_line(&run(&sandbox, &["token_usage_all_harnesses"]));
     let token_rows = all_tokens["harnesses"].as_array().unwrap();
-    assert_eq!(token_rows.len(), 5);
+    assert_eq!(token_rows.len(), 6);
     assert_eq!(token_rows[0]["profile"], "default");
     assert_eq!(token_rows[0]["tokens"]["total"], 256_974);
     assert_eq!(token_rows[1]["profile"], "work");
@@ -481,11 +561,10 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
     );
 
     // *_all_harnesses rejects --profile with exit status 2.
-    let bad_cli = run(
-        &sandbox,
-        &["usage_limits_all_harnesses", "--profile", "work"],
-    );
-    assert_eq!(bad_cli.status.code(), Some(2));
+    for tool in ["usage_limits_all_harnesses", "token_usage_all_harnesses"] {
+        let bad_cli = run(&sandbox, &[tool, "--profile", "work"]);
+        assert_eq!(bad_cli.status.code(), Some(2), "{tool}");
+    }
 
     // Privacy: secrets and directory paths never reach outputs or cache files.
     let mut texts = vec![
@@ -494,6 +573,11 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
         all_limits.to_string(),
         default_tokens.to_string(),
         work_tokens.to_string(),
+        work_sources.to_string(),
+        work_limit_windows.to_string(),
+        work_login.to_string(),
+        empty_codex_sources_json.to_string(),
+        empty_codex_recent_json.to_string(),
         all_tokens.to_string(),
     ];
     let cache_dir = sandbox.root().join("cache/to11y");
@@ -514,12 +598,72 @@ fn explicit_profiles_isolate_limits_tokens_and_cache() {
     for text in &texts {
         for secret in [
             "secret-work-claude-dir",
+            "secret-codex-empty",
             "secret-work-tok",
             "secret-work-session",
         ] {
             assert!(!text.contains(secret), "{secret} leaked in {text}");
         }
     }
+}
+
+#[test]
+fn a_stale_non_default_profile_exits_3_in_single_and_all_harnesses() {
+    let sandbox = Sandbox::new("cli-stale-profile").own_fixtures();
+    let work_dir = sandbox.root().join("claude-work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    sandbox.fixture(
+        "claude-code--work.json",
+        r#"{"five_hour":{"utilization":25.0,"resets_at":"2026-11-23T17:00:00Z"}}"#,
+    );
+    let sandbox = sandbox.env(
+        "TO11Y_PROFILES",
+        format!("claude-code:work={}", work_dir.display()),
+    );
+    let ok = run(
+        &sandbox,
+        &[
+            "usage_limits",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "work",
+        ],
+    );
+    assert_eq!(ok.status.code(), Some(0));
+
+    sandbox.fixture(
+        "claude-code--work.json",
+        r#"{"to11y_unavailable": {"kind": "failed", "detail": "HTTP 503."}}"#,
+    );
+    let later = sandbox.at("2026-11-23T14:40:00Z");
+    let single = run(
+        &later,
+        &[
+            "usage_limits",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "work",
+        ],
+    );
+    assert_eq!(single.status.code(), Some(3));
+    let single_json = json_line(&single);
+    assert_eq!(single_json["profile"], "work");
+    assert_eq!(single_json["stale"]["reason"], "failed");
+    assert_eq!(single_json["last_known"]["windows"][0]["used_percent"], 25);
+
+    let all = run(&later, &["usage_limits_all_harnesses"]);
+    assert_eq!(all.status.code(), Some(3));
+    let all_json = json_line(&all);
+    let work_row = all_json["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["harness"] == "claude-code" && r["profile"] == "work")
+        .unwrap();
+    assert_eq!(work_row["stale"]["reason"], "failed");
+    assert_eq!(work_row["last_known"]["scopes"][0]["used_percent"], 25);
 }
 
 #[test]
@@ -532,7 +676,12 @@ fn t3_code_antigravity_providers_are_discovered_and_isolated() {
         )
     };
     let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_444_270);
-    for (folder, input) in [("4ffd129e29358337", 100), ("99aabbccddeeff00", 500)] {
+    for (folder, input) in [
+        ("4ffd129e29358337", 100),
+        ("99aabbccddeeff00", 500),
+        ("alice-work", 250),
+        ("778899aa", 350),
+    ] {
         let log = sandbox.write(
             &format!(
                 "{base}/{folder}/antigravity-acp/brain/c1/.system_generated/logs/transcript_full.jsonl"
@@ -546,6 +695,13 @@ fn t3_code_antigravity_providers_are_discovered_and_isolated() {
             .set_modified(at)
             .unwrap();
     }
+    // Empty ACP-only provider without a brain/ directory yet.
+    std::fs::create_dir_all(
+        sandbox
+            .root()
+            .join(format!("{base}/empty1234/antigravity-acp")),
+    )
+    .unwrap();
     let agy_fixture = |remaining: f64| {
         json!({
             "groups": [{
@@ -594,11 +750,10 @@ fn t3_code_antigravity_providers_are_discovered_and_isolated() {
         .iter()
         .filter(|row| row["harness"] == "antigravity")
         .collect();
-    assert_eq!(agy_rows.len(), 2);
-    assert_eq!(agy_rows[0]["profile"], "t3-4ffd12");
-    assert_eq!(agy_rows[0]["scopes"][0]["used_percent"], 20);
-    assert_eq!(agy_rows[1]["profile"], "t3-99aabb");
-    assert_eq!(agy_rows[1]["scopes"][0]["used_percent"], 90);
+    assert_eq!(agy_rows.len(), 5);
+    assert_eq!(agy_rows[1]["profile"], "t3-778899");
+    assert_eq!(agy_rows[2]["profile"], "t3-99aabb");
+    assert_eq!(agy_rows[2]["scopes"][0]["used_percent"], 90);
 
     let all_tokens = json_line(&run(&sandbox, &["token_usage_all_harnesses"]));
     let agy_tokens: Vec<&Value> = all_tokens["harnesses"]
@@ -607,9 +762,64 @@ fn t3_code_antigravity_providers_are_discovered_and_isolated() {
         .iter()
         .filter(|row| row["harness"] == "antigravity")
         .collect();
-    assert_eq!(agy_tokens.len(), 2);
-    assert_eq!(agy_tokens[0]["profile"], "t3-4ffd12");
-    assert_eq!(agy_tokens[0]["tokens"]["total"], 150);
-    assert_eq!(agy_tokens[1]["profile"], "t3-99aabb");
-    assert_eq!(agy_tokens[1]["tokens"]["total"], 550);
+    assert_eq!(agy_tokens.len(), 5);
+    let find_total = |profile: &str| {
+        agy_tokens
+            .iter()
+            .find(|row| row["profile"] == profile)
+            .unwrap()["tokens"]["total"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(find_total("t3-4ffd12"), 150);
+    assert_eq!(find_total("t3-99aabb"), 550);
+
+    // Non-email, short-hex, and empty ACP-only T3 folders mask folder names.
+    let mut masked_outputs = vec![all.to_string(), all_tokens.to_string()];
+    for row in &agy_tokens {
+        let profile = row["profile"].as_str().unwrap();
+        if row.get("tokens").is_some() {
+            let src = json_line(&run(
+                &sandbox,
+                &[
+                    "token_usage_sources",
+                    "--harness",
+                    "antigravity",
+                    "--profile",
+                    profile,
+                ],
+            ));
+            assert_eq!(src["folder"], "…/antigravity-acp/brain");
+            masked_outputs.push(src.to_string());
+        } else {
+            assert_eq!(row["unavailable"], "no_logs");
+            let empty_recent = run(
+                &sandbox,
+                &[
+                    "token_usage_recent",
+                    "--harness",
+                    "antigravity",
+                    "--profile",
+                    profile,
+                ],
+            );
+            assert_eq!(empty_recent.status.code(), Some(1));
+            let empty_json = json_line(&empty_recent);
+            assert_eq!(
+                empty_json["message"],
+                "No Antigravity logs in …/antigravity-acp/brain."
+            );
+            masked_outputs.push(empty_json.to_string());
+        }
+    }
+    for entry in std::fs::read_dir(sandbox.root().join("cache/to11y")).unwrap() {
+        let entry = entry.unwrap();
+        masked_outputs.push(entry.file_name().to_string_lossy().into_owned());
+        masked_outputs.push(std::fs::read_to_string(entry.path()).unwrap());
+    }
+    for text in &masked_outputs {
+        for secret in ["alice-work", "778899aa", "empty1234"] {
+            assert!(!text.contains(secret), "{secret} leaked in {text}");
+        }
+    }
 }

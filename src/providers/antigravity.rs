@@ -150,6 +150,7 @@ fn run_agy(
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .env("PATH", &search)
             .env("BROWSER", &no_browser)
+            .env_remove("GEMINI_HOME")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -380,7 +381,7 @@ mod tests {
         dir.script(
             "bin/agy",
             &format!(
-                r#"[ "$TO11Y_NO_AGY" = 1 ] && [ "$(pwd -P)" = "{cache}" ] && [ "$*" = "-p /usage --output-format json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] && [ "$(command -v xdg-open)" = "{stub}" ] && [ "$BROWSER" = "{stub}" ] && ! xdg-open https://example.invalid && PATH=/usr/bin:/bin exec cat "{AGY_FIXTURE}"; exit 3"#,
+                r#"[ -z "${{GEMINI_HOME+x}}" ] && [ "$TO11Y_NO_AGY" = 1 ] && [ "$(pwd -P)" = "{cache}" ] && [ "$*" = "-p /usage --output-format json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] && [ "$(command -v xdg-open)" = "{stub}" ] && [ "$BROWSER" = "{stub}" ] && ! xdg-open https://example.invalid && PATH=/usr/bin:/bin exec cat "{AGY_FIXTURE}"; exit 3"#,
                 cache = cache.display(),
                 stub = stub.display(),
             ),

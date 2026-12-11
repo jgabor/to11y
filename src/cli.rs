@@ -27,7 +27,8 @@ Usage:
 Options for a tool:
   --harness NAME  claude-code, codex, droid, or antigravity. Defaults to
                   TO11Y_HARNESS. The *_all_harnesses tools take none.
-  --profile NAME  Account profile. Defaults to the active one.
+  --profile NAME  Account profile. Defaults to the active one. Not for
+                  *_all_harnesses.
   --period P      5h, 24h, 7d, or 30d, for the token tools. Defaults to 24h.
   --pretty        Indent the JSON.
 

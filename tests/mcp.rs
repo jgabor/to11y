@@ -531,7 +531,7 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
         .collect();
     assert_eq!(t3_tokens, [120, 320]);
 
-    // Sources masks the email-named T3 provider folder too.
+    // Sources masks the email-named T3 provider folder and external Codex dir.
     let email_profile = agy_rows[2]["profile"].as_str().unwrap().to_owned();
     let sources = text(
         &client
@@ -543,6 +543,19 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
             .unwrap(),
     );
     assert_eq!(sources["profile"], email_profile);
+    assert_eq!(sources["folder"], "…/antigravity-acp/brain");
+
+    let codex_sources = text(
+        &client
+            .call_tool(call(
+                "token_usage_sources",
+                json!({"harness": "codex", "profile": "work"}),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(codex_sources["profile"], "work");
+    assert_eq!(codex_sources["folder"], "…/sessions");
 
     // Privacy check across outputs and cache files.
     let mut texts = vec![
@@ -551,6 +564,7 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
         all_limits.to_string(),
         all_tokens.to_string(),
         sources.to_string(),
+        codex_sources.to_string(),
     ];
     for entry in std::fs::read_dir(sandbox.root().join("cache/to11y")).unwrap() {
         let entry = entry.unwrap();
@@ -570,4 +584,68 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
     }
 
     client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_token_usage_session_rejects_non_active_profiles() {
+    let sandbox = Sandbox::new("mcp-non-active-session").with_logs("planted-session-claude");
+    let claude_work = sandbox.root().join("claude-work");
+    std::fs::create_dir_all(claude_work.join("projects")).unwrap();
+    let codex_work = sandbox.root().join("codex-work");
+    let cwd = std::env::current_dir().unwrap();
+    let rollout = sandbox.write(
+        "codex-work/sessions/2026/11/23/rollout.jsonl",
+        &format!(
+            "{{\"timestamp\":\"2026-11-23T14:30:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"w1\",\"cwd\":\"{}\"}}}}\n{{\"timestamp\":\"2026-11-23T14:30:05Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":50,\"cached_input_tokens\":0,\"output_tokens\":10}},\"last_token_usage\":{{\"input_tokens\":50,\"cached_input_tokens\":0,\"output_tokens\":10}}}},\"rate_limits\":null}}}}\n",
+            cwd.display()
+        ),
+    );
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_444_270);
+    std::fs::File::options()
+        .append(true)
+        .open(&rollout)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+
+    let sandbox = sandbox.env(
+        "TO11Y_PROFILES",
+        format!(
+            "claude-code:work={},codex:work={}",
+            claude_work.display(),
+            codex_work.display()
+        ),
+    );
+
+    let claude_client = connect(&sandbox, "claude-code", ClientLifecycleMode::Initialize).await;
+    let active_claude = claude_client
+        .call_tool(call("token_usage_session", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(active_claude.is_error, Some(false));
+    assert_eq!(text(&active_claude)["profile"], "default");
+
+    let other_claude = claude_client
+        .call_tool(call("token_usage_session", json!({"profile": "work"})))
+        .await
+        .unwrap();
+    assert_eq!(other_claude.is_error, Some(true));
+    assert_eq!(text(&other_claude)["unavailable"], "no_session");
+    assert_eq!(text(&other_claude)["profile"], "work");
+    claude_client.cancel().await.unwrap();
+
+    let codex_client = connect(
+        &sandbox,
+        "codex-mcp-client",
+        ClientLifecycleMode::Initialize,
+    )
+    .await;
+    let other_codex = codex_client
+        .call_tool(call("token_usage_session", json!({"profile": "work"})))
+        .await
+        .unwrap();
+    assert_eq!(other_codex.is_error, Some(true));
+    assert_eq!(text(&other_codex)["unavailable"], "no_session");
+    assert_eq!(text(&other_codex)["profile"], "work");
+    codex_client.cancel().await.unwrap();
 }

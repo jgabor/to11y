@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::env::{Env, fnv1a_64};
+use crate::env::{Env, fnv1a_64, normalize_path};
 use crate::model::Harness;
 
 /// One account profile for a harness.
@@ -23,12 +23,16 @@ pub struct Profile {
 
 /// All profiles for `harness`, in stable order, with one marked `active`.
 pub fn list(env: &Env, harness: Harness) -> Vec<Profile> {
+    list_with_meta(env, harness).0
+}
+
+fn list_with_meta(env: &Env, harness: Harness) -> (Vec<Profile>, bool) {
     let explicit = parse_explicit(env.profiles.as_deref(), harness);
     let mut used_labels: HashSet<String> = HashSet::from(["default".to_owned()]);
     let mut explicit_paths: Vec<PathBuf> = Vec::new();
     for (label, path) in &explicit {
         used_labels.insert(label.clone());
-        explicit_paths.push(canonical_or_norm(path));
+        explicit_paths.push(normalize_path(path));
     }
 
     let discovered = if harness == Harness::Antigravity {
@@ -37,13 +41,14 @@ pub fn list(env: &Env, harness: Harness) -> Vec<Profile> {
         Vec::new()
     };
 
-    let default_path = default_dir(env, harness).map(|p| canonical_or_norm(&p));
-    let override_path = override_dir(env, harness).map(canonical_or_norm);
+    let default_path = default_dir(env, harness).map(|p| normalize_path(&p));
+    let override_path = override_dir(env, harness).map(normalize_path);
     let override_differs = match (&override_path, &default_path) {
         (Some(over), Some(def)) => over != def,
         (Some(_), None) => true,
         (None, _) => false,
     };
+    let override_matches_default = override_path.is_some() && !override_differs;
 
     let mut listed_paths: Vec<PathBuf> = Vec::new();
     let default_claimed = default_path
@@ -52,19 +57,25 @@ pub fn list(env: &Env, harness: Harness) -> Vec<Profile> {
     let has_other = !discovered.is_empty() || !explicit.is_empty() || override_differs;
 
     let mut entries: Vec<(String, Option<PathBuf>, Env)> = Vec::new();
-    if !default_claimed && (!has_other || default_exists(env, harness)) {
+    if !default_claimed && (!has_other || default_exists(env, harness) || override_matches_default)
+    {
         if let Some(def) = &default_path {
             listed_paths.push(def.clone());
         }
+        let default_override = if harness == Harness::ClaudeCode && override_matches_default {
+            override_dir(env, harness).map(Path::to_path_buf)
+        } else {
+            None
+        };
         entries.push((
             "default".to_owned(),
             default_path.clone(),
-            env_with_dir(env, harness, None),
+            env_with_dir(env, harness, default_override),
         ));
     }
 
     for (label, path) in discovered {
-        let key = canonical_or_norm(&path);
+        let key = normalize_path(&path);
         if !listed_paths.contains(&key) {
             listed_paths.push(key.clone());
             entries.push((label, Some(key), env_with_dir(env, harness, Some(path))));
@@ -72,10 +83,19 @@ pub fn list(env: &Env, harness: Harness) -> Vec<Profile> {
     }
 
     for (label, path) in explicit {
-        let key = canonical_or_norm(&path);
+        let key = normalize_path(&path);
         if !listed_paths.contains(&key) {
             listed_paths.push(key.clone());
-            entries.push((label, Some(key), env_with_dir(env, harness, Some(path))));
+            let dir = if default_path.as_ref() == Some(&key) {
+                if harness == Harness::ClaudeCode && override_matches_default {
+                    override_dir(env, harness).map(Path::to_path_buf)
+                } else {
+                    None
+                }
+            } else {
+                Some(path)
+            };
+            entries.push((label, Some(key), env_with_dir(env, harness, dir)));
         }
     }
 
@@ -111,7 +131,13 @@ pub fn list(env: &Env, harness: Harness) -> Vec<Profile> {
         first.active = true;
     }
 
-    profiles
+    for profile in &mut profiles {
+        if !profile.active {
+            clear_caller_session(&mut profile.env);
+        }
+    }
+
+    (profiles, default_claimed)
 }
 
 /// Resolves a single profile for `harness`, and says whether results should
@@ -121,17 +147,19 @@ pub fn select(
     harness: Harness,
     requested: Option<&str>,
 ) -> Result<(Profile, bool), String> {
-    let profiles = list(env, harness);
+    let (profiles, default_claimed) = list_with_meta(env, harness);
     if let Some(name) = requested {
         if let Some(found) = profiles.iter().find(|p| p.name == name) {
             let show = profiles.len() > 1 || found.name != "default";
             return Ok((found.clone(), show));
         }
-        if name == "default" {
+        if name == "default" && !default_claimed {
+            let mut profile_env = env_with_dir(env, harness, None);
+            clear_caller_session(&mut profile_env);
             let profile = Profile {
                 name: "default".to_owned(),
                 active: false,
-                env: env_with_dir(env, harness, None),
+                env: profile_env,
             };
             return Ok((profile, true));
         }
@@ -181,7 +209,7 @@ fn parse_explicit(raw: Option<&str>, harness: Harness) -> Vec<(String, PathBuf)>
         if !path.is_absolute() {
             continue;
         }
-        let key = canonical_or_norm(&path);
+        let key = normalize_path(&path);
         if seen_paths.contains(&key) {
             continue;
         }
@@ -245,7 +273,7 @@ fn discover_t3(
 
     let mut out = Vec::new();
     for (folder_name, path) in folders {
-        let key = canonical_or_norm(&path);
+        let key = normalize_path(&path);
         if explicit_paths.contains(&key) {
             continue;
         }
@@ -308,9 +336,14 @@ fn default_exists(env: &Env, harness: Harness) -> bool {
     };
     match harness {
         Harness::ClaudeCode | Harness::Codex | Harness::Droid => dir.is_dir(),
-        Harness::Antigravity => ["antigravity", "antigravity-cli", "antigravity-acp"]
-            .into_iter()
-            .any(|sub| dir.join(sub).is_dir()),
+        Harness::Antigravity => [
+            "antigravity",
+            "antigravity-ide",
+            "antigravity-cli",
+            "antigravity-acp",
+        ]
+        .into_iter()
+        .any(|sub| dir.join(sub).is_dir()),
     }
 }
 
@@ -325,8 +358,15 @@ fn env_with_dir(base: &Env, harness: Harness, dir: Option<PathBuf>) -> Env {
     env
 }
 
-fn canonical_or_norm(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.components().collect())
+/// Clears the caller's session context so querying a non-active profile
+/// doesn't claim or look up the active session.
+fn clear_caller_session(env: &mut Env) {
+    env.claude_session_id = None;
+    env.pid = None;
+    env.proc_dir = None;
+    if !env.cli {
+        env.cwd = None;
+    }
 }
 
 #[cfg(test)]
@@ -433,7 +473,8 @@ mod tests {
                 "{name}"
             );
         }
-        // Without ~/.gemini/antigravity*, default is omitted and first is active.
+        // Without ~/.gemini/antigravity*, default is omitted and first is
+        // active.
         assert!(profiles[0].active);
         assert!(!profiles[1].active);
     }
@@ -527,5 +568,161 @@ mod tests {
             err,
             "Unknown profile nope for antigravity. Available profiles: t3-4ffd12."
         );
+    }
+
+    #[test]
+    fn antigravity_ide_keeps_default_active_alongside_t3_folders() {
+        let dir = TempDir::new("profiles-ide");
+        dir.write("home/.gemini/antigravity-ide/mcp_config.json", "{}");
+        dir.write(
+            "home/.t3/userdata/providers/antigravity/4ffd129e29358337/antigravity-acp/x",
+            "",
+        );
+        let env = home_env(&dir);
+        let profiles = list(&env, Harness::Antigravity);
+        let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["default", "t3-4ffd12"]);
+        let (selected, show) = select(&env, Harness::Antigravity, None).unwrap();
+        assert_eq!(selected.name, "default");
+        assert!(selected.active);
+        assert!(show);
+    }
+
+    #[test]
+    fn claude_default_dir_handling_preserves_claude_json_location() {
+        let dir = TempDir::new("profiles-claude-json");
+        let default_claude = dir.path().join("home/.claude");
+
+        // Explicit CLAUDE_CONFIG_DIR=$HOME/.claude preserves the setting so
+        // claude_json() reads ~/.claude/.claude.json.
+        let env_explicit = Env {
+            claude_config_dir: Some(default_claude.clone()),
+            ..home_env(&dir)
+        };
+        let profiles = list(&env_explicit, Harness::ClaudeCode);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "default");
+        assert!(profiles[0].active);
+        assert_eq!(
+            profiles[0].env.claude_json(),
+            Some(default_claude.join(".claude.json"))
+        );
+
+        // Aliasing ~/.claude in TO11Y_PROFILES when CLAUDE_CONFIG_DIR is unset
+        // keeps claude_json() at ~/.claude.json and replaces "default".
+        let env_aliased = Env {
+            profiles: Some(format!("claude-code:personal={}", default_claude.display())),
+            ..home_env(&dir)
+        };
+        let profiles = list(&env_aliased, Harness::ClaudeCode);
+        let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["personal"]);
+        assert!(profiles[0].active);
+        assert_eq!(
+            profiles[0].env.claude_json(),
+            Some(dir.path().join("home/.claude.json"))
+        );
+        let err = select(&env_aliased, Harness::ClaudeCode, Some("default")).unwrap_err();
+        assert_eq!(
+            err,
+            "Unknown profile default for claude-code. Available profiles: personal."
+        );
+    }
+
+    #[test]
+    fn aliasing_a_symlinked_default_gemini_dir_stays_non_isolated() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("profiles-symlink-gemini");
+        dir.write("real-gemini/antigravity-cli/x", "");
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        symlink(
+            dir.path().join("real-gemini"),
+            dir.path().join("home/.gemini"),
+        )
+        .unwrap();
+        let env = Env {
+            profiles: Some(format!(
+                "antigravity:main={}",
+                dir.path().join("real-gemini").display()
+            )),
+            ..home_env(&dir)
+        };
+        let profiles = list(&env, Harness::Antigravity);
+        let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["main"]);
+        assert!(profiles[0].active);
+        assert!(!profiles[0].env.antigravity_isolated());
+        assert_eq!(
+            profiles[0].env.cache_key(Harness::Antigravity),
+            "antigravity"
+        );
+    }
+
+    #[test]
+    fn unique_labels_disambiguate_collisions_with_explicit_profiles() {
+        let dir = TempDir::new("profiles-collisions");
+        let base = "home/.t3/userdata/providers/antigravity";
+        dir.write(&format!("{base}/4ffd129e29358337/antigravity-acp/x"), "");
+        let alt_agy = dir.path().join("alt-agy");
+        let custom_agy = dir.path().join("custom-agy");
+        let env = Env {
+            profiles: Some(format!(
+                "antigravity:t3-4ffd12={},antigravity:active={}",
+                alt_agy.display(),
+                custom_agy.display()
+            )),
+            gemini_home: Some(dir.path().join("extra-active")),
+            ..home_env(&dir)
+        };
+        let profiles = list(&env, Harness::Antigravity);
+        let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["t3-4ffd12-2", "t3-4ffd12", "active", "active-2"]);
+    }
+
+    #[test]
+    fn non_active_profiles_clear_caller_session_fields() {
+        let dir = TempDir::new("profiles-session-clear");
+        dir.write("home/.claude/settings.json", "{}");
+        dir.write("home/.codex/auth.json", "{}");
+        let work_claude = dir.path().join("work-claude");
+        let work_codex = dir.path().join("work-codex");
+        let base = Env {
+            profiles: Some(format!(
+                "claude-code:work={},codex:work={}",
+                work_claude.display(),
+                work_codex.display()
+            )),
+            claude_session_id: Some("sess-1".to_owned()),
+            pid: Some(42),
+            proc_dir: Some("/proc".into()),
+            cwd: Some("/work/app".into()),
+            cli: false,
+            ..home_env(&dir)
+        };
+        let (active, _) = select(&base, Harness::ClaudeCode, Some("default")).unwrap();
+        assert!(active.active);
+        assert_eq!(active.env.claude_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(active.env.pid, Some(42));
+        assert_eq!(active.env.proc_dir, Some("/proc".into()));
+
+        let (other_claude, _) = select(&base, Harness::ClaudeCode, Some("work")).unwrap();
+        assert!(!other_claude.active);
+        assert_eq!(other_claude.env.claude_session_id, None);
+        assert_eq!(other_claude.env.pid, None);
+        assert_eq!(other_claude.env.proc_dir, None);
+        assert_eq!(other_claude.env.cwd, None);
+
+        let (other_codex, _) = select(&base, Harness::Codex, Some("work")).unwrap();
+        assert!(!other_codex.active);
+        assert_eq!(other_codex.env.cwd, None);
+
+        // CLI mode keeps cwd so --profile finds the latest session in cwd.
+        let cli_base = Env { cli: true, ..base };
+        let (cli_codex, _) = select(&cli_base, Harness::Codex, Some("work")).unwrap();
+        assert_eq!(cli_codex.env.cwd, Some("/work/app".into()));
+        assert_eq!(cli_codex.env.claude_session_id, None);
+        assert_eq!(cli_codex.env.pid, None);
+        assert_eq!(cli_codex.env.proc_dir, None);
     }
 }
