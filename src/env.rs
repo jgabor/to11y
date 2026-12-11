@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::model::Harness;
 use crate::time;
 
 #[derive(Clone, Debug, Default)]
@@ -12,6 +13,8 @@ pub struct Env {
     pub xdg_cache_home: Option<PathBuf>,
     pub claude_config_dir: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
+    /// `FACTORY_HOME`: the Factory folder in place of `~/.factory`.
+    pub factory_home: Option<PathBuf>,
     /// `GEMINI_HOME`: the Gemini folder in place of `~/.gemini`. T3 Code
     /// sets it for the agy it runs, and agy's children inherit it.
     pub gemini_home: Option<PathBuf>,
@@ -75,6 +78,7 @@ impl Env {
             xdg_cache_home: dir("XDG_CACHE_HOME"),
             claude_config_dir: dir("CLAUDE_CONFIG_DIR"),
             codex_home: dir("CODEX_HOME"),
+            factory_home: dir("FACTORY_HOME"),
             gemini_home: dir("GEMINI_HOME"),
             dbus_address: text("DBUS_SESSION_BUS_ADDRESS"),
             path: var("PATH").filter(|value| !value.is_empty()),
@@ -126,32 +130,77 @@ impl Env {
     }
 
     pub fn factory_dir(&self) -> Option<PathBuf> {
-        self.in_home(".factory")
+        self.factory_home
+            .clone()
+            .or_else(|| self.in_home(".factory"))
     }
 
     pub fn antigravity_dir(&self) -> Option<PathBuf> {
         self.in_home(".gemini/antigravity")
     }
 
+    /// Whether Antigravity is pointed at a `GEMINI_HOME` other than
+    /// `~/.gemini`, isolating it from the standalone sign-in, keyring,
+    /// and logs.
+    pub fn antigravity_isolated(&self) -> bool {
+        self.gemini_home
+            .as_ref()
+            .is_some_and(|dir| self.in_home(".gemini").as_ref() != Some(dir))
+    }
+
     /// Where the Antigravity CLI keeps its conversations, and its sign-in
     /// when it doesn't use the keyring: `antigravity-cli`, and
     /// `antigravity-acp` for agy run as an ACP agent, as T3 Code runs it.
-    /// Each is looked for in `~/.gemini`, then in `GEMINI_HOME`. The first
-    /// is where a plain `agy` writes, since it ignores `GEMINI_HOME`.
+    /// When `GEMINI_HOME` is isolated, only folders under it are returned.
     pub fn antigravity_cli_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        for gemini in [self.in_home(".gemini"), self.gemini_home.clone()]
+        let root = if self.antigravity_isolated() {
+            self.gemini_home.clone()
+        } else {
+            self.in_home(".gemini")
+        };
+        let Some(gemini) = root else {
+            return Vec::new();
+        };
+        ["antigravity-cli", "antigravity-acp"]
             .into_iter()
-            .flatten()
-        {
-            for app in ["antigravity-cli", "antigravity-acp"] {
-                let dir = gemini.join(app);
-                if !dirs.contains(&dir) {
-                    dirs.push(dir);
-                }
-            }
+            .map(|app| gemini.join(app))
+            .collect()
+    }
+
+    /// The profile folder for `harness`.
+    pub fn profile_dir(&self, harness: Harness) -> Option<PathBuf> {
+        match harness {
+            Harness::ClaudeCode => self.claude_dir(),
+            Harness::Codex => self.codex_dir(),
+            Harness::Droid => self.factory_dir(),
+            Harness::Antigravity => self.gemini_home.clone().or_else(|| self.in_home(".gemini")),
         }
-        dirs
+    }
+
+    /// The cache key for `harness`: its name for the default home folder,
+    /// or its name and a hash of the overridden profile folder.
+    pub fn cache_key(&self, harness: Harness) -> String {
+        let Some(path) = self.profile_dir(harness) else {
+            return harness.name().to_owned();
+        };
+        if self.default_dir(harness).as_ref() == Some(&path) {
+            return harness.name().to_owned();
+        }
+        format!(
+            "{}-{:016x}",
+            harness.name(),
+            fnv1a_64(path.as_os_str().as_encoded_bytes())
+        )
+    }
+
+    fn default_dir(&self, harness: Harness) -> Option<PathBuf> {
+        let name = match harness {
+            Harness::ClaudeCode => ".claude",
+            Harness::Codex => ".codex",
+            Harness::Droid => ".factory",
+            Harness::Antigravity => ".gemini",
+        };
+        self.in_home(name)
     }
 
     /// When to11y started: the test clock if set, else the real start.
@@ -181,6 +230,15 @@ impl Env {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +260,7 @@ mod tests {
         let env = env(&[("HOME", "/home/u")]);
         assert_eq!(env.claude_dir(), Some("/home/u/.claude".into()));
         assert_eq!(env.codex_dir(), Some("/home/u/.codex".into()));
+        assert_eq!(env.factory_dir(), Some("/home/u/.factory".into()));
         assert_eq!(env.cache_dir(), Some("/home/u/.cache/to11y".into()));
     }
 
@@ -211,10 +270,12 @@ mod tests {
             ("HOME", "/home/u"),
             ("CLAUDE_CONFIG_DIR", "/c"),
             ("CODEX_HOME", "/x"),
+            ("FACTORY_HOME", "/f"),
             ("XDG_CACHE_HOME", "/cache"),
         ]);
         assert_eq!(env.claude_dir(), Some("/c".into()));
         assert_eq!(env.codex_dir(), Some("/x".into()));
+        assert_eq!(env.factory_dir(), Some("/f".into()));
         assert_eq!(env.cache_dir(), Some("/cache/to11y".into()));
     }
 
@@ -223,16 +284,21 @@ mod tests {
         let env = env(&[
             ("HOME", "/home/u"),
             ("XDG_CACHE_HOME", "cache"),
+            ("FACTORY_HOME", "relative"),
+            ("GEMINI_HOME", ""),
             ("TO11Y_HARNESS", ""),
         ]);
         assert_eq!(env.cache_dir(), Some("/home/u/.cache/to11y".into()));
+        assert_eq!(env.factory_dir(), Some("/home/u/.factory".into()));
+        assert_eq!(env.gemini_home, None);
         assert_eq!(env.harness, None);
         assert_eq!(super::Env::from_vars(|_| None).cache_dir(), None);
     }
 
     #[test]
-    fn antigravity_folders_include_gemini_home_once() {
+    fn an_isolated_gemini_home_excludes_the_default_antigravity_folders() {
         let plain = env(&[("HOME", "/home/u")]);
+        assert!(!plain.antigravity_isolated());
         assert_eq!(
             plain.antigravity_cli_dirs(),
             [
@@ -241,13 +307,94 @@ mod tests {
             ]
         );
         let t3 = env(&[("HOME", "/home/u"), ("GEMINI_HOME", "/t3/profile")]);
-        assert_eq!(t3.antigravity_cli_dirs().len(), 4);
-        assert!(
-            t3.antigravity_cli_dirs()
-                .contains(&PathBuf::from("/t3/profile/antigravity-acp"))
+        assert!(t3.antigravity_isolated());
+        assert_eq!(
+            t3.antigravity_cli_dirs(),
+            [
+                PathBuf::from("/t3/profile/antigravity-cli"),
+                PathBuf::from("/t3/profile/antigravity-acp"),
+            ]
         );
         let same = env(&[("HOME", "/home/u"), ("GEMINI_HOME", "/home/u/.gemini")]);
-        assert_eq!(same.antigravity_cli_dirs().len(), 2);
+        assert!(!same.antigravity_isolated());
+        assert_eq!(
+            same.antigravity_cli_dirs(),
+            [
+                PathBuf::from("/home/u/.gemini/antigravity-cli"),
+                PathBuf::from("/home/u/.gemini/antigravity-acp"),
+            ]
+        );
+        let no_home = env(&[("GEMINI_HOME", "/t3/profile")]);
+        assert!(no_home.antigravity_isolated());
+        assert_eq!(
+            no_home.antigravity_cli_dirs(),
+            [
+                PathBuf::from("/t3/profile/antigravity-cli"),
+                PathBuf::from("/t3/profile/antigravity-acp"),
+            ]
+        );
+        assert!(env(&[]).antigravity_cli_dirs().is_empty());
+    }
+
+    #[test]
+    fn cache_keys_keep_default_names_and_hash_overridden_profiles() {
+        let plain = env(&[("HOME", "/home/u")]);
+        for harness in Harness::ALL {
+            assert_eq!(plain.cache_key(harness), harness.name());
+        }
+        let empty = env(&[]);
+        for harness in Harness::ALL {
+            assert_eq!(empty.cache_key(harness), harness.name());
+        }
+        let explicit_default = env(&[
+            ("HOME", "/home/u"),
+            ("CLAUDE_CONFIG_DIR", "/home/u/.claude"),
+            ("CODEX_HOME", "/home/u/.codex"),
+            ("FACTORY_HOME", "/home/u/.factory"),
+            ("GEMINI_HOME", "/home/u/.gemini"),
+        ]);
+        for harness in Harness::ALL {
+            assert_eq!(explicit_default.cache_key(harness), harness.name());
+        }
+        let a = env(&[
+            ("HOME", "/home/u"),
+            ("CLAUDE_CONFIG_DIR", "/profiles/secret-work/claude"),
+            ("CODEX_HOME", "/profiles/secret-work/codex"),
+            ("FACTORY_HOME", "/profiles/secret-work/factory"),
+            ("GEMINI_HOME", "/profiles/secret-work/gemini"),
+        ]);
+        let b = env(&[
+            ("HOME", "/home/u"),
+            ("CLAUDE_CONFIG_DIR", "/profiles/other/claude"),
+            ("CODEX_HOME", "/profiles/other/codex"),
+            ("FACTORY_HOME", "/profiles/other/factory"),
+            ("GEMINI_HOME", "/profiles/other/gemini"),
+        ]);
+        for harness in Harness::ALL {
+            let key_a = a.cache_key(harness);
+            let key_b = b.cache_key(harness);
+            assert_ne!(key_a, harness.name());
+            assert_ne!(key_a, key_b);
+            assert!(key_a.starts_with(&format!("{}-", harness.name())));
+            assert_eq!(key_a.len(), harness.name().len() + 1 + 16);
+            assert!(!key_a.contains("secret-work"), "{key_a}");
+            assert!(!key_a.contains('/'), "{key_a}");
+        }
+        assert_eq!(
+            a.profile_dir(Harness::Droid),
+            Some("/profiles/secret-work/factory".into())
+        );
+        assert_eq!(
+            a.profile_dir(Harness::Antigravity),
+            Some("/profiles/secret-work/gemini".into())
+        );
+    }
+
+    #[test]
+    fn fnv1a_matches_standard_test_vectors() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
     }
 
     #[test]

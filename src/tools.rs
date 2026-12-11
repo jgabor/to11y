@@ -361,8 +361,10 @@ impl Tools {
 
     fn reading(&self, harness: Harness, now: i64) -> Reading {
         let cx = self.context();
+        let key = self.env.cache_key(harness);
         self.cache.get(
             harness,
+            &key,
             now,
             || providers::saved(harness, &self.env, now),
             || providers::fetch_within(harness, cx, now, providers::DEADLINE),
@@ -438,6 +440,7 @@ impl Tools {
                         );
                         let renewal = if harness == Harness::Antigravity
                             && !self.env.no_agy
+                            && !self.env.antigravity_isolated()
                             && self.env.find_program("agy").is_some()
                         {
                             "to11y runs agy on the next check, which renews it.".to_owned()
@@ -458,7 +461,8 @@ impl Tools {
                 out.insert("message".to_owned(), json!(why.message(harness)));
             }
         }
-        if let Some(reading) = self.cache.peek(harness) {
+        let key = self.env.cache_key(harness);
+        if let Some(reading) = self.cache.peek(harness, &key) {
             let mut last = Map::new();
             last.insert(
                 "age".to_owned(),
@@ -1386,5 +1390,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn login_status_does_not_promise_agy_renewal_for_an_isolated_gemini_home() {
+        let dir = crate::testing::TempDir::new("tools-agy-isolated");
+        dir.script("bin/agy", "exit 0");
+        dir.write(
+            "home/.gemini/antigravity-cli/antigravity-oauth-token",
+            r#"{"token":{"access_token":"ya29-plain","expiry":"2026-11-23T14:00:00Z"}}"#,
+        );
+        dir.write(
+            "t3/antigravity-acp/antigravity-oauth-token",
+            r#"{"token":{"access_token":"ya29-t3","expiry":"2026-11-23T14:00:00Z"}}"#,
+        );
+        let base = Env {
+            home: Some(dir.path().join("home")),
+            path: Some(dir.path().join("bin").into_os_string()),
+            now: Some(NOW),
+            ..Env::default()
+        };
+        let (plain, error) = call(
+            &Tools::new(base.clone()),
+            "usage_login_status",
+            json!({"harness": "antigravity"}),
+        );
+        assert!(!error, "{plain}");
+        assert_eq!(
+            plain["renewal"],
+            "to11y runs agy on the next check, which renews it."
+        );
+        let isolated = Env {
+            gemini_home: Some(dir.path().join("t3")),
+            ..base
+        };
+        let (iso, error) = call(
+            &Tools::new(isolated),
+            "usage_login_status",
+            json!({"harness": "antigravity"}),
+        );
+        assert!(!error, "{iso}");
+        assert_eq!(iso["renewal"], "Using antigravity renews it.");
     }
 }
