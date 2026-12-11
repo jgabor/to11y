@@ -45,11 +45,12 @@ pub fn fetch(cx: &Context, now: i64) -> Result<Snapshot, Failure> {
 }
 
 /// The reading from `agy`, which renews the stored sign-in. `refused` is
-/// Google's refusal of the direct call, if there was one. Without agy, the
+/// Google's refusal of the direct call, if there was one. Without agy, or
+/// when `GEMINI_HOME` is isolated (plain `agy` ignores `GEMINI_HOME`), the
 /// sign-in stays as Google left it: refused, or else expired.
 fn renew(cx: &Context, refused: Option<Failure>, now: i64) -> Result<Snapshot, Failure> {
     let cannot_renew = || refused.unwrap_or_else(|| Unavailable::SignInExpired.into());
-    if cx.env.no_agy {
+    if cx.env.no_agy || cx.env.antigravity_isolated() {
         return Err(cannot_renew());
     }
     let (Some(program), Some(dir)) = (cx.env.find_program("agy"), cx.env.cache_dir()) else {
@@ -149,6 +150,7 @@ fn run_agy(
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .env("PATH", &search)
             .env("BROWSER", &no_browser)
+            .env_remove("GEMINI_HOME")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -379,7 +381,7 @@ mod tests {
         dir.script(
             "bin/agy",
             &format!(
-                r#"[ "$TO11Y_NO_AGY" = 1 ] && [ "$(pwd -P)" = "{cache}" ] && [ "$*" = "-p /usage --output-format json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] && [ "$(command -v xdg-open)" = "{stub}" ] && [ "$BROWSER" = "{stub}" ] && ! xdg-open https://example.invalid && PATH=/usr/bin:/bin exec cat "{AGY_FIXTURE}"; exit 3"#,
+                r#"[ -z "${{GEMINI_HOME+x}}" ] && [ "$TO11Y_NO_AGY" = 1 ] && [ "$(pwd -P)" = "{cache}" ] && [ "$*" = "-p /usage --output-format json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] && [ "$(command -v xdg-open)" = "{stub}" ] && [ "$BROWSER" = "{stub}" ] && ! xdg-open https://example.invalid && PATH=/usr/bin:/bin exec cat "{AGY_FIXTURE}"; exit 3"#,
                 cache = cache.display(),
                 stub = stub.display(),
             ),
@@ -501,6 +503,38 @@ mod tests {
             Unavailable::SignInRefused("Google refused the stored sign-in (HTTP 401).".to_owned());
         let snapshot = renew(&context(&dir, expired()), Some(why.into()), NOW).unwrap();
         assert_eq!(snapshot.windows.len(), 5);
+    }
+
+    #[test]
+    fn an_isolated_gemini_home_never_runs_agy_on_expiry_or_refusal() {
+        let dir = TempDir::new("agy-isolated-no-renew");
+        let marker = dir.path().join("agy-ran");
+        dir.script(
+            "bin/agy",
+            &format!(
+                r#"PATH=/usr/bin:/bin; touch "{}"; exec cat "{AGY_FIXTURE}""#,
+                marker.display()
+            ),
+        );
+        dir.write(
+            "t3/profile/antigravity-acp/antigravity-oauth-token",
+            r#"{"token":{"access_token":"ya29-t3","expiry":"2026-11-23T14:00:00Z"}}"#,
+        );
+        let mut cx = context(&dir, MemoryKeyring::default());
+        Arc::make_mut(&mut cx.env).gemini_home = Some(dir.path().join("t3/profile"));
+
+        let expired_err = fetch(&cx, NOW).unwrap_err();
+        assert_eq!(expired_err.why, Unavailable::SignInExpired);
+        assert!(!marker.exists(), "agy ran for an isolated GEMINI_HOME");
+
+        let why =
+            Unavailable::SignInRefused("Google refused the stored sign-in (HTTP 401).".to_owned());
+        let refused_err = renew(&cx, Some(why.clone().into()), NOW).unwrap_err();
+        assert_eq!(refused_err.why, why);
+        assert!(
+            !marker.exists(),
+            "agy ran on refusal for an isolated GEMINI_HOME"
+        );
     }
 
     #[test]

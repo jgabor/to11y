@@ -16,6 +16,7 @@ pub struct Sandbox {
     fixtures: PathBuf,
     claude_session: Option<String>,
     now: String,
+    extra: Vec<(String, PathBuf)>,
 }
 
 impl Sandbox {
@@ -28,6 +29,7 @@ impl Sandbox {
             fixtures: PathBuf::from(FIXTURES),
             claude_session: None,
             now: NOW.to_owned(),
+            extra: Vec::new(),
         }
     }
 
@@ -62,6 +64,22 @@ impl Sandbox {
         self
     }
 
+    /// Sets an additional environment variable for the binary.
+    pub fn env(mut self, key: &str, value: impl Into<PathBuf>) -> Self {
+        self.extra.push((key.to_owned(), value.into()));
+        self
+    }
+
+    /// Writes `text` at `relative` under `self.root`, creating parent folders.
+    pub fn write(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
     pub fn fixture(&self, name: &str, text: &str) {
         std::fs::write(self.fixtures.join(name), text).unwrap();
     }
@@ -71,16 +89,17 @@ impl Sandbox {
     }
 
     /// The environment the binary runs with, and nothing else.
-    pub fn vars(&self) -> Vec<(&'static str, PathBuf)> {
+    pub fn vars(&self) -> Vec<(String, PathBuf)> {
         let mut vars = vec![
-            ("HOME", self.root.join("home")),
-            ("XDG_CACHE_HOME", self.root.join("cache")),
-            ("TO11Y_FIXTURES", self.fixtures.clone()),
-            ("TO11Y_NOW", PathBuf::from(&self.now)),
+            ("HOME".to_owned(), self.root.join("home")),
+            ("XDG_CACHE_HOME".to_owned(), self.root.join("cache")),
+            ("TO11Y_FIXTURES".to_owned(), self.fixtures.clone()),
+            ("TO11Y_NOW".to_owned(), PathBuf::from(&self.now)),
         ];
         if let Some(session) = &self.claude_session {
-            vars.push(("CLAUDE_CODE_SESSION_ID", PathBuf::from(session)));
+            vars.push(("CLAUDE_CODE_SESSION_ID".to_owned(), PathBuf::from(session)));
         }
+        vars.extend(self.extra.iter().cloned());
         vars
     }
 

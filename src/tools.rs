@@ -13,6 +13,7 @@ use crate::env::Env;
 use crate::http;
 use crate::model::{Harness, Origin, Snapshot, Unavailable};
 use crate::pace::{self, Assessed, Scope, Verdict};
+use crate::profiles::{self, Profile};
 use crate::providers::{self, Context};
 use crate::time;
 use crate::tokens::{Period, report};
@@ -183,6 +184,13 @@ pub fn list() -> Value {
                         "description": "Coding agent to check. Defaults to the one calling.",
                     }),
                 );
+                properties.insert(
+                    "profile".to_owned(),
+                    json!({
+                        "type": "string",
+                        "description": "Account profile.",
+                    }),
+                );
             }
             if tool.args.period() {
                 properties.insert(
@@ -235,6 +243,15 @@ impl Tools {
         })
     }
 
+    fn context_for(&self, env: &Env) -> Context {
+        let base = self.context();
+        Context {
+            env: Arc::new(env.clone()),
+            keyring: Arc::clone(&base.keyring),
+            client: base.client.clone(),
+        }
+    }
+
     /// A `tools/call` result. `client` is the calling harness's MCP client
     /// name, if known.
     pub fn call(&self, name: &str, arguments: &Value, client: Option<&str>) -> Value {
@@ -242,7 +259,7 @@ impl Tools {
         let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
             return failure(&format!("Unknown tool: {name}"));
         };
-        let (named, period) = match parse_arguments(tool, arguments) {
+        let (named, requested_profile, period) = match parse_arguments(tool, arguments) {
             Ok(parsed) => parsed,
             Err(message) => return failure(&message),
         };
@@ -256,21 +273,46 @@ impl Tools {
             Ok(harness) => harness,
             Err(message) => return failure(&message),
         };
+        let (profile, show_profile) =
+            match profiles::select(env, harness, requested_profile.as_deref()) {
+                Ok(selected) => selected,
+                Err(message) => return failure(&message),
+            };
+        let label = show_profile.then_some(profile.name.as_str());
         match name {
-            "usage_login_status" => return result(self.login_status(harness, now), false),
-            "token_usage_session" => return answer(report::session(harness, env, now)),
-            "token_usage_recent" => return answer(report::recent(harness, env, now, period)),
-            "token_usage_by_model" => return answer(report::by_model(harness, env, now, period)),
-            "token_usage_by_project" => {
-                return answer(report::by_project(harness, env, now, period));
+            "usage_login_status" => {
+                return result(self.login_status(harness, &profile, label, now), false);
             }
-            "token_usage_sources" => return answer(report::sources(harness, env, now)),
+            "token_usage_session" => {
+                return answer_with_profile(report::session(harness, &profile.env, now), label);
+            }
+            "token_usage_recent" => {
+                return answer_with_profile(
+                    report::recent(harness, &profile.env, now, period),
+                    label,
+                );
+            }
+            "token_usage_by_model" => {
+                return answer_with_profile(
+                    report::by_model(harness, &profile.env, now, period),
+                    label,
+                );
+            }
+            "token_usage_by_project" => {
+                return answer_with_profile(
+                    report::by_project(harness, &profile.env, now, period),
+                    label,
+                );
+            }
+            "token_usage_sources" => {
+                return answer_with_profile(report::sources(harness, &profile.env, now), label);
+            }
             _ => {}
         }
-        let reading = self.reading(harness, now);
+        let reading = self.reading(harness, &profile, now);
         let Some(snapshot) = &reading.snapshot else {
             let why = reading.failure.unwrap_or(Unavailable::NotSignedIn);
-            return unavailable(harness, &why);
+            return unavailable(harness, label, &why);
         };
         let (assessed, scopes) = pace::assess(&snapshot.windows, now);
         let age = time::duration(now - snapshot.fetched_at);
@@ -316,7 +358,7 @@ impl Tools {
             "usage_extra_credits" => credits(&mut body, snapshot),
             "subscription_plan" => plan(&mut body, harness, snapshot),
             "token_usage_limit_windows" => {
-                let mut windows = report::limit_windows(harness, env, now, snapshot);
+                let mut windows = report::limit_windows(harness, &profile.env, now, snapshot);
                 windows.remove("harness");
                 body.extend(windows);
             }
@@ -324,6 +366,9 @@ impl Tools {
         }
         let mut out = Map::new();
         out.insert("harness".to_owned(), json!(harness.name()));
+        if let Some(name) = label {
+            out.insert("profile".to_owned(), json!(name));
+        }
         match &reading.failure {
             None => out.extend(body),
             Some(why) => {
@@ -359,21 +404,45 @@ impl Tools {
             })
     }
 
-    fn reading(&self, harness: Harness, now: i64) -> Reading {
-        let cx = self.context();
+    fn reading(&self, harness: Harness, profile: &Profile, now: i64) -> Reading {
+        let cx = self.context_for(&profile.env);
+        let key = profile.env.cache_key(harness);
         self.cache.get(
             harness,
+            &key,
             now,
-            || providers::saved(harness, &self.env, now),
-            || providers::fetch_within(harness, cx, now, providers::DEADLINE),
+            || providers::saved(harness, &profile.env, now),
+            || {
+                providers::fetch_profile_within(
+                    harness,
+                    Some(&profile.name),
+                    &cx,
+                    now,
+                    providers::DEADLINE,
+                )
+            },
         )
     }
 
     fn all_harnesses(&self, now: i64) -> Value {
-        let readings: Vec<(Harness, Reading)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = Harness::ALL
-                .map(|harness| scope.spawn(move || (harness, self.reading(harness, now))))
+        let mut targets: Vec<(Harness, Profile, bool)> = Vec::new();
+        for harness in Harness::ALL {
+            let list = profiles::list(&self.env, harness);
+            let multi = list.len() > 1;
+            for profile in list {
+                let show = multi || profile.name != "default";
+                targets.push((harness, profile, show));
+            }
+        }
+        let readings: Vec<(Harness, Profile, bool, Reading)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = targets
                 .into_iter()
+                .map(|(harness, profile, show)| {
+                    scope.spawn(move || {
+                        let reading = self.reading(harness, &profile, now);
+                        (harness, profile, show, reading)
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
@@ -382,9 +451,12 @@ impl Tools {
         });
         let harnesses: Vec<Value> = readings
             .iter()
-            .map(|(harness, reading)| {
+            .map(|(harness, profile, show, reading)| {
                 let mut out = Map::new();
                 out.insert("harness".to_owned(), json!(harness.name()));
+                if *show {
+                    out.insert("profile".to_owned(), json!(profile.name));
+                }
                 match (&reading.snapshot, &reading.failure) {
                     (None, why) => {
                         let why = why.clone().unwrap_or(Unavailable::NotSignedIn);
@@ -422,11 +494,20 @@ impl Tools {
     }
 
     /// What to11y can tell about a harness without asking its provider.
-    fn login_status(&self, harness: Harness, now: i64) -> Value {
+    fn login_status(
+        &self,
+        harness: Harness,
+        profile: &Profile,
+        label: Option<&str>,
+        now: i64,
+    ) -> Value {
         let keyring: &dyn Keyring = &*self.context().keyring;
         let mut out = Map::new();
         out.insert("harness".to_owned(), json!(harness.name()));
-        match creds::login(harness, &self.env, keyring) {
+        if let Some(name) = label {
+            out.insert("profile".to_owned(), json!(name));
+        }
+        match creds::login(harness, &profile.env, keyring) {
             Ok(login) => {
                 out.insert("signed_in".to_owned(), json!(true));
                 out.insert("source".to_owned(), json!(login.source.name()));
@@ -437,8 +518,9 @@ impl Tools {
                             json!(time::duration(now - at) + " ago"),
                         );
                         let renewal = if harness == Harness::Antigravity
-                            && !self.env.no_agy
-                            && self.env.find_program("agy").is_some()
+                            && !profile.env.no_agy
+                            && !profile.env.antigravity_isolated()
+                            && profile.env.find_program("agy").is_some()
                         {
                             "to11y runs agy on the next check, which renews it.".to_owned()
                         } else {
@@ -458,7 +540,8 @@ impl Tools {
                 out.insert("message".to_owned(), json!(why.message(harness)));
             }
         }
-        if let Some(reading) = self.cache.peek(harness) {
+        let key = profile.env.cache_key(harness);
+        if let Some(reading) = self.cache.peek(harness, &key) {
             let mut last = Map::new();
             last.insert(
                 "age".to_owned(),
@@ -514,17 +597,21 @@ fn harness_names() -> String {
     names.join(", ")
 }
 
-/// The harness and period in a tool's arguments. Missing ones are `None`
-/// and the default period.
-fn parse_arguments(tool: &Tool, arguments: &Value) -> Result<(Option<Harness>, Period), String> {
+/// The harness, profile, and period in a tool's arguments. Missing ones are
+/// `None` and the default period.
+fn parse_arguments(
+    tool: &Tool,
+    arguments: &Value,
+) -> Result<(Option<Harness>, Option<String>, Period), String> {
     let map = match arguments {
-        Value::Null => return Ok((None, Period::Day)),
+        Value::Null => return Ok((None, None, Period::Day)),
         Value::Object(map) => map,
         _ => return Err("Arguments must be an object.".to_owned()),
     };
     let mut allowed = Vec::new();
     if tool.args.harness() {
         allowed.push("harness");
+        allowed.push("profile");
     }
     if tool.args.period() {
         allowed.push("period");
@@ -548,6 +635,12 @@ fn parse_arguments(tool: &Tool, arguments: &Value) -> Result<(Option<Harness>, P
             })?),
             Some(_) => return Err(format!("harness must be one of: {}.", harness_names())),
         };
+    let profile = match map.get("profile") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.is_empty() => Some(name.clone()),
+        Some(Value::String(_)) => return Err("profile must not be empty.".to_owned()),
+        Some(_) => return Err("profile must be a string.".to_owned()),
+    };
     let periods = || {
         let names: Vec<&str> = Period::ALL.iter().map(|p| p.name()).collect();
         names.join(", ")
@@ -558,10 +651,17 @@ fn parse_arguments(tool: &Tool, arguments: &Value) -> Result<(Option<Harness>, P
             .ok_or_else(|| format!("Unknown period {name}. Use one of: {}.", periods()))?,
         Some(_) => return Err(format!("period must be one of: {}.", periods())),
     };
-    Ok((harness, period))
+    Ok((harness, profile, period))
 }
 
 fn answer((value, is_error): report::Answer) -> Value {
+    result(value, is_error)
+}
+
+fn answer_with_profile((mut value, is_error): report::Answer, label: Option<&str>) -> Value {
+    if let (Some(name), Value::Object(map)) = (label, &mut value) {
+        map.insert("profile".to_owned(), json!(name));
+    }
     result(value, is_error)
 }
 
@@ -576,15 +676,15 @@ fn failure(message: &str) -> Value {
     result(json!({ "error": message }), true)
 }
 
-fn unavailable(harness: Harness, why: &Unavailable) -> Value {
-    result(
-        json!({
-            "harness": harness.name(),
-            "unavailable": why.kind(),
-            "message": why.message(harness),
-        }),
-        true,
-    )
+fn unavailable(harness: Harness, label: Option<&str>, why: &Unavailable) -> Value {
+    let mut out = Map::new();
+    out.insert("harness".to_owned(), json!(harness.name()));
+    if let Some(name) = label {
+        out.insert("profile".to_owned(), json!(name));
+    }
+    out.insert("unavailable".to_owned(), json!(why.kind()));
+    out.insert("message".to_owned(), json!(why.message(harness)));
+    result(Value::Object(out), true)
 }
 
 fn put(map: &mut Map<String, Value>, key: &str, value: Value) {
@@ -1344,7 +1444,7 @@ mod tests {
         let (out, _) = call(&tools(), "usage_limits", json!({"period": "7d"}));
         assert_eq!(
             out["error"],
-            "Unknown argument period. usage_limits takes: harness."
+            "Unknown argument period. usage_limits takes: harness, profile."
         );
         let (out, _) = call(
             &tools(),
@@ -1386,5 +1486,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn login_status_does_not_promise_agy_renewal_for_an_isolated_gemini_home() {
+        let dir = crate::testing::TempDir::new("tools-agy-isolated");
+        dir.script("bin/agy", "exit 0");
+        dir.write(
+            "home/.gemini/antigravity-cli/antigravity-oauth-token",
+            r#"{"token":{"access_token":"ya29-plain","expiry":"2026-11-23T14:00:00Z"}}"#,
+        );
+        dir.write(
+            "t3/antigravity-acp/antigravity-oauth-token",
+            r#"{"token":{"access_token":"ya29-t3","expiry":"2026-11-23T14:00:00Z"}}"#,
+        );
+        let base = Env {
+            home: Some(dir.path().join("home")),
+            path: Some(dir.path().join("bin").into_os_string()),
+            now: Some(NOW),
+            ..Env::default()
+        };
+        let (plain, error) = call(
+            &Tools::new(base.clone()),
+            "usage_login_status",
+            json!({"harness": "antigravity"}),
+        );
+        assert!(!error, "{plain}");
+        assert_eq!(
+            plain["renewal"],
+            "to11y runs agy on the next check, which renews it."
+        );
+        let isolated = Env {
+            gemini_home: Some(dir.path().join("t3")),
+            ..base
+        };
+        let (iso, error) = call(
+            &Tools::new(isolated),
+            "usage_login_status",
+            json!({"harness": "antigravity"}),
+        );
+        assert!(!error, "{iso}");
+        assert_eq!(iso["renewal"], "Using antigravity renews it.");
+    }
+
+    #[test]
+    fn claude_saved_reading_works_with_default_dir_override_and_profile_alias() {
+        let dir = crate::testing::TempDir::new("tools-claude-saved-alias");
+        let utilization: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/claude-code.json")).unwrap();
+        let settings = |age_secs: i64| {
+            json!({
+                "oauthAccount": {"accountUuid": "acct-1"},
+                "cachedUsageUtilization": {
+                    "fetchedAtMs": (NOW - age_secs) * 1000,
+                    "accountUuid": "acct-1",
+                    "utilization": utilization,
+                },
+            })
+            .to_string()
+        };
+        dir.write(
+            "home/.claude/.credentials.json",
+            r#"{"claudeAiOauth":{"accessToken":"secret-tok","subscriptionType":"max"}}"#,
+        );
+        dir.write("home/.claude/.claude.json", &settings(60));
+        dir.write("home/.claude.json", &settings(180));
+        let default_claude = dir.path().join("home/.claude");
+
+        // Case 1: CLAUDE_CONFIG_DIR=$HOME/.claude reads ~/.claude/.claude.json.
+        let tools_dir = Tools::new(Env {
+            home: Some(dir.path().join("home")),
+            xdg_cache_home: Some(dir.path().join("cache1")),
+            claude_config_dir: Some(default_claude.clone()),
+            now: Some(NOW),
+            ..Env::default()
+        });
+        let (out, error) = call(
+            &tools_dir,
+            "usage_limits",
+            json!({"harness": "claude-code"}),
+        );
+        assert!(!error, "{out}");
+        assert_eq!(out["saved_copy"]["age"], "1m");
+        assert!(out.get("profile").is_none(), "{out}");
+
+        // Case 2: TO11Y_PROFILES alias of ~/.claude reads ~/.claude.json.
+        let tools_alias = Tools::new(Env {
+            home: Some(dir.path().join("home")),
+            xdg_cache_home: Some(dir.path().join("cache2")),
+            profiles: Some(format!("claude-code:personal={}", default_claude.display())),
+            now: Some(NOW),
+            ..Env::default()
+        });
+        let (out, error) = call(
+            &tools_alias,
+            "usage_limits",
+            json!({"harness": "claude-code", "profile": "personal"}),
+        );
+        assert!(!error, "{out}");
+        assert_eq!(out["profile"], "personal");
+        assert_eq!(out["saved_copy"]["age"], "3m");
     }
 }

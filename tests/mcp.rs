@@ -366,3 +366,286 @@ fn version_and_help_print_without_serving() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
+    let sandbox = Sandbox::new("mcp-multi-profile")
+        .own_fixtures()
+        .with_logs("planted-session-claude");
+    let base = "home/.t3/userdata/providers/antigravity";
+    let step = |input: u64| {
+        format!(
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-23T14:31:10Z","model":"gemini-4-argon","content":"hi","input_tokens":{input},"cache_read_tokens":0,"output_tokens":20}}"#
+        )
+    };
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_444_270);
+    for (folder, input) in [
+        ("4ffd129e29358337", 100),
+        ("planted-user@example.invalid", 300),
+    ] {
+        let log = sandbox.write(
+            &format!(
+                "{base}/{folder}/antigravity-acp/brain/c1/.system_generated/logs/transcript_full.jsonl"
+            ),
+            &step(input),
+        );
+        std::fs::File::options()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+    let codex_work = sandbox.root().join("secret-codex-work");
+    let codex_log = sandbox.write(
+        "secret-codex-work/sessions/2026/11/23/rollout.jsonl",
+        "{\"timestamp\":\"2026-11-23T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"t1\",\"cwd\":\"/work/app\",\"creator_account_id\":\"acct-planted\"}}\n{\"timestamp\":\"2026-11-23T10:00:05Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":200,\"cached_input_tokens\":0,\"output_tokens\":50},\"last_token_usage\":{\"input_tokens\":200,\"cached_input_tokens\":0,\"output_tokens\":50}},\"rate_limits\":null}}\n",
+    );
+    std::fs::File::options()
+        .append(true)
+        .open(&codex_log)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+
+    sandbox.fixture(
+        "antigravity--t3-4ffd12.json",
+        &json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [{
+                    "window": "5h",
+                    "remainingFraction": 0.75,
+                    "resetTime": "2026-11-23T18:31:10Z"
+                }]
+            }]
+        })
+        .to_string(),
+    );
+    sandbox.fixture(
+        "codex--work.json",
+        &json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 65,
+                    "limit_window_seconds": 18000,
+                    "reset_at": 1_795_455_070
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let active_t3 = sandbox.root().join(format!("{base}/4ffd129e29358337"));
+    let sandbox = sandbox.env("GEMINI_HOME", &active_t3).env(
+        "TO11Y_PROFILES",
+        format!("codex:work={}", codex_work.display()),
+    );
+
+    let client = connect(
+        &sandbox,
+        "antigravity-client",
+        ClientLifecycleMode::Initialize,
+    )
+    .await;
+    let listed = client.list_all_tools().await.unwrap();
+    assert_eq!(listed.len(), 17);
+    let list_json = serde_json::to_string(&json!({"tools": listed})).unwrap();
+    assert!(
+        list_json.len() < 8_800,
+        "tools/list size {}",
+        list_json.len()
+    );
+
+    // Calling harness is antigravity, active profile is t3-4ffd12.
+    let active = text(
+        &client
+            .call_tool(call("usage_limits", Value::Null))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(active["harness"], "antigravity");
+    assert_eq!(active["profile"], "t3-4ffd12");
+    assert_eq!(active["windows"][0]["used_percent"], 25);
+
+    // Explicit profile selection for another harness.
+    let work = text(
+        &client
+            .call_tool(call(
+                "usage_limits",
+                json!({"harness": "codex", "profile": "work"}),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(work["harness"], "codex");
+    assert_eq!(work["profile"], "work");
+    assert_eq!(work["windows"][0]["used_percent"], 65);
+
+    // usage_limits_all_harnesses returns one row per profile.
+    let all_limits = text(
+        &client
+            .call_tool(call("usage_limits_all_harnesses", Value::Null))
+            .await
+            .unwrap(),
+    );
+    let rows = all_limits["harnesses"].as_array().unwrap();
+    let codex_rows: Vec<&Value> = rows.iter().filter(|r| r["harness"] == "codex").collect();
+    assert_eq!(codex_rows.len(), 2);
+    assert_eq!(codex_rows[0]["profile"], "default");
+    assert_eq!(codex_rows[1]["profile"], "work");
+    let agy_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["harness"] == "antigravity")
+        .collect();
+    // default (~/.gemini/antigravity-cli from with_logs) + 2 T3 profiles.
+    assert_eq!(agy_rows.len(), 3);
+    assert_eq!(agy_rows[0]["profile"], "default");
+    assert_eq!(agy_rows[1]["profile"], "t3-4ffd12");
+    assert!(agy_rows[2]["profile"].as_str().unwrap().starts_with("t3-"));
+    // Single-profile harnesses omit "profile".
+    let claude_row = rows.iter().find(|r| r["harness"] == "claude-code").unwrap();
+    assert!(claude_row.get("profile").is_none());
+
+    // token_usage_all_harnesses reports separate totals per profile.
+    let all_tokens = text(
+        &client
+            .call_tool(call("token_usage_all_harnesses", json!({"period": "24h"})))
+            .await
+            .unwrap(),
+    );
+    let token_rows = all_tokens["harnesses"].as_array().unwrap();
+    let codex_work_tokens = token_rows
+        .iter()
+        .find(|r| r["harness"] == "codex" && r["profile"] == "work")
+        .unwrap();
+    assert_eq!(codex_work_tokens["tokens"]["total"], 250);
+    let t3_tokens: Vec<u64> = token_rows
+        .iter()
+        .filter(|r| {
+            r["harness"] == "antigravity"
+                && r["profile"].as_str().is_some_and(|p| p.starts_with("t3-"))
+        })
+        .map(|r| r["tokens"]["total"].as_u64().unwrap())
+        .collect();
+    assert_eq!(t3_tokens, [120, 320]);
+
+    // Sources masks the email-named T3 provider folder and external Codex dir.
+    let email_profile = agy_rows[2]["profile"].as_str().unwrap().to_owned();
+    let sources = text(
+        &client
+            .call_tool(call(
+                "token_usage_sources",
+                json!({"harness": "antigravity", "profile": email_profile}),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(sources["profile"], email_profile);
+    assert_eq!(sources["folder"], "…/antigravity-acp/brain");
+
+    let codex_sources = text(
+        &client
+            .call_tool(call(
+                "token_usage_sources",
+                json!({"harness": "codex", "profile": "work"}),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(codex_sources["profile"], "work");
+    assert_eq!(codex_sources["folder"], "…/sessions");
+
+    // Privacy check across outputs and cache files.
+    let mut texts = vec![
+        active.to_string(),
+        work.to_string(),
+        all_limits.to_string(),
+        all_tokens.to_string(),
+        sources.to_string(),
+        codex_sources.to_string(),
+    ];
+    for entry in std::fs::read_dir(sandbox.root().join("cache/to11y")).unwrap() {
+        let entry = entry.unwrap();
+        texts.push(entry.file_name().to_string_lossy().into_owned());
+        texts.push(std::fs::read_to_string(entry.path()).unwrap());
+    }
+    for text in &texts {
+        for secret in [
+            "planted-user",
+            "example.invalid",
+            "4ffd129e29358337",
+            "secret-codex-work",
+            "acct-planted",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked in {text}");
+        }
+    }
+
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_token_usage_session_rejects_non_active_profiles() {
+    let sandbox = Sandbox::new("mcp-non-active-session").with_logs("planted-session-claude");
+    let claude_work = sandbox.root().join("claude-work");
+    std::fs::create_dir_all(claude_work.join("projects")).unwrap();
+    let codex_work = sandbox.root().join("codex-work");
+    let cwd = std::env::current_dir().unwrap();
+    let rollout = sandbox.write(
+        "codex-work/sessions/2026/11/23/rollout.jsonl",
+        &format!(
+            "{{\"timestamp\":\"2026-11-23T14:30:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"w1\",\"cwd\":\"{}\"}}}}\n{{\"timestamp\":\"2026-11-23T14:30:05Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":50,\"cached_input_tokens\":0,\"output_tokens\":10}},\"last_token_usage\":{{\"input_tokens\":50,\"cached_input_tokens\":0,\"output_tokens\":10}}}},\"rate_limits\":null}}}}\n",
+            cwd.display()
+        ),
+    );
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_444_270);
+    std::fs::File::options()
+        .append(true)
+        .open(&rollout)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+
+    let sandbox = sandbox.env(
+        "TO11Y_PROFILES",
+        format!(
+            "claude-code:work={},codex:work={}",
+            claude_work.display(),
+            codex_work.display()
+        ),
+    );
+
+    let claude_client = connect(&sandbox, "claude-code", ClientLifecycleMode::Initialize).await;
+    let active_claude = claude_client
+        .call_tool(call("token_usage_session", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(active_claude.is_error, Some(false));
+    assert_eq!(text(&active_claude)["profile"], "default");
+
+    let other_claude = claude_client
+        .call_tool(call("token_usage_session", json!({"profile": "work"})))
+        .await
+        .unwrap();
+    assert_eq!(other_claude.is_error, Some(true));
+    assert_eq!(text(&other_claude)["unavailable"], "no_session");
+    assert_eq!(text(&other_claude)["profile"], "work");
+    claude_client.cancel().await.unwrap();
+
+    let codex_client = connect(
+        &sandbox,
+        "codex-mcp-client",
+        ClientLifecycleMode::Initialize,
+    )
+    .await;
+    let other_codex = codex_client
+        .call_tool(call("token_usage_session", json!({"profile": "work"})))
+        .await
+        .unwrap();
+    assert_eq!(other_codex.is_error, Some(true));
+    assert_eq!(text(&other_codex)["unavailable"], "no_session");
+    assert_eq!(text(&other_codex)["profile"], "work");
+    codex_client.cancel().await.unwrap();
+}

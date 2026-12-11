@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Event, Period, Scan, Tokens, antigravity, claude, codex, droid, list, scan, scan_files,
 };
-use crate::env::Env;
+use crate::env::{Env, normalize_path};
 use crate::model::{Harness, Snapshot, WindowState};
 use crate::providers::slug;
 use crate::time;
@@ -71,20 +71,25 @@ pub fn by_project(harness: Harness, env: &Env, now: i64, period: Period) -> Answ
 }
 
 pub fn all_harnesses(env: &Env, now: i64, period: Period) -> Answer {
-    let rows: Vec<Value> = Harness::ALL
-        .iter()
-        .map(|&harness| {
-            let (answer, _) = recent(harness, env, now, period);
+    let mut rows = Vec::new();
+    for harness in Harness::ALL {
+        let profiles = crate::profiles::list(env, harness);
+        let multi = profiles.len() > 1;
+        for profile in profiles {
+            let (answer, _) = recent(harness, &profile.env, now, period);
             let mut row = Map::new();
             row.insert("harness".to_owned(), json!(harness.name()));
+            if multi || profile.name != "default" {
+                row.insert("profile".to_owned(), json!(profile.name));
+            }
             for key in ["tokens", "unavailable"] {
                 if let Some(value) = answer.get(key) {
                     row.insert(key.to_owned(), value.clone());
                 }
             }
-            Value::Object(row)
-        })
-        .collect();
+            rows.push(Value::Object(row));
+        }
+    }
     (json!({ "period": period.name(), "harnesses": rows }), false)
 }
 
@@ -291,7 +296,7 @@ pub fn sources(harness: Harness, env: &Env, now: i64) -> Answer {
     let folders: Vec<String> = listing
         .roots
         .iter()
-        .map(|root| display_path(root, env))
+        .map(|root| display_source_path(harness, root, env))
         .collect();
     match folders.as_slice() {
         [] => return unavailable(harness, env),
@@ -381,9 +386,12 @@ fn header(harness: Harness) -> Map<String, Value> {
 }
 
 fn unavailable(harness: Harness, env: &Env) -> Answer {
-    let folder = roots(harness, env)
-        .first()
-        .map(|root| display_path(root, env));
+    let candidates = roots(harness, env);
+    let folder = candidates
+        .iter()
+        .find(|root| root.parent().is_some_and(Path::is_dir))
+        .or_else(|| candidates.first())
+        .map(|root| display_source_path(harness, root, env));
     let mut out = header(harness);
     out.insert("unavailable".to_owned(), json!("no_logs"));
     out.insert(
@@ -510,6 +518,46 @@ pub fn project_name(cwd: &str, env: &Env) -> String {
     display_path(path, env)
 }
 
+fn display_source_path(harness: Harness, path: &Path, env: &Env) -> String {
+    let prefix = if env.is_default_profile(harness) {
+        env.default_dir(harness)
+            .map_or_else(|| "…".to_owned(), |dir| display_path(&dir, env))
+    } else {
+        "…".to_owned()
+    };
+    let Some(root) = env.profile_dir(harness) else {
+        return prefix;
+    };
+    let rel = path
+        .strip_prefix(&root)
+        .map(Path::to_path_buf)
+        .or_else(|_| {
+            normalize_path(path)
+                .strip_prefix(normalize_path(&root))
+                .map(Path::to_path_buf)
+        });
+    let Ok(rel) = rel else {
+        return prefix;
+    };
+    let mut parts = Vec::new();
+    for part in rel.components() {
+        let part = part.as_os_str().to_string_lossy();
+        if part.is_empty() || part == "/" || part == "." {
+            continue;
+        }
+        parts.push(if looks_like_id(&part) {
+            "…".to_owned()
+        } else {
+            part.into_owned()
+        });
+    }
+    if parts.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}/{}", parts.join("/"))
+    }
+}
+
 fn display_path(path: &Path, env: &Env) -> String {
     let (prefix, rest) = match env
         .home
@@ -532,10 +580,12 @@ fn display_path(path: &Path, env: &Env) -> String {
 }
 
 /// A run of 12 or more letters and digits with at least 4 digits, as in a
-/// UUID's last group, a hash, or a ULID.
+/// UUID's last group, a hash, or a ULID, or an email-like segment.
 fn looks_like_id(part: &str) -> bool {
-    part.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|run| run.len() >= 12 && run.chars().filter(char::is_ascii_digit).count() >= 4)
+    part.contains('@')
+        || part
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|run| run.len() >= 12 && run.chars().filter(char::is_ascii_digit).count() >= 4)
 }
 
 #[cfg(test)]
@@ -612,5 +662,132 @@ mod tests {
         assert!(!out.contains_key("reasoning"));
         assert_eq!(out["cache_read_percent"], json!(75.0));
         assert!(tokens_json(Harness::Codex, &t, 1).contains_key("cache_write"));
+    }
+
+    #[test]
+    fn non_default_profile_sources_and_no_logs_mask_profile_roots() {
+        let dir = crate::testing::TempDir::new("report-sources-mask");
+        let step = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-23T14:31:10Z","model":"gemini-4-argon","content":"hi","input_tokens":10,"cache_read_tokens":0,"output_tokens":5}"#;
+        let home = dir.path().join("home");
+
+        // Default profile keeps the ~/... display format.
+        dir.write("home/.claude/projects/p/s.jsonl", "{}");
+        let default_env = Env {
+            home: Some(home.clone()),
+            ..Env::default()
+        };
+        let (default_src, err) = sources(Harness::ClaudeCode, &default_env, 1_795_444_270);
+        assert!(!err, "{default_src}");
+        assert_eq!(default_src["folder"], "~/.claude/projects");
+
+        // External explicit profile outside $HOME masks its root in sources()
+        // and no_logs.
+        let ext_missing = dir.path().join("srv/acme-corp/secret-codex-empty");
+        let ext_present = dir.path().join("srv/acme-corp/secret-codex-present");
+        dir.write(
+            "srv/acme-corp/secret-codex-present/sessions/2026/11/23/rollout.jsonl",
+            "",
+        );
+        let codex_empty = Env {
+            home: Some(home.clone()),
+            codex_home: Some(ext_missing),
+            ..Env::default()
+        };
+        let (no_logs, err) = sources(Harness::Codex, &codex_empty, 1_795_444_270);
+        assert!(err);
+        assert_eq!(no_logs["unavailable"], "no_logs");
+        assert_eq!(no_logs["message"], "No Codex logs in …/sessions.");
+        let codex_present = Env {
+            home: Some(home.clone()),
+            codex_home: Some(ext_present),
+            ..Env::default()
+        };
+        let (codex_src, err) = sources(Harness::Codex, &codex_present, 1_795_444_270);
+        assert!(!err, "{codex_src}");
+        assert_eq!(codex_src["folder"], "…/sessions");
+
+        // T3 folders with non-email or short/letter-heavy hex names mask the
+        // profile root in both sources() and no_logs.
+        for folder in ["alice-work", "4ffd129e", "abcdefabcdefabcd"] {
+            let log = dir.write(
+                &format!(
+                    "home/.t3/userdata/providers/antigravity/{folder}/antigravity-acp/brain/c1/.system_generated/logs/transcript_full.jsonl"
+                ),
+                step,
+            );
+            let t3_env = Env {
+                home: Some(home.clone()),
+                gemini_home: Some(
+                    home.join(format!(".t3/userdata/providers/antigravity/{folder}")),
+                ),
+                ..Env::default()
+            };
+            let (src, err) = sources(Harness::Antigravity, &t3_env, 1_795_444_270);
+            assert!(!err, "{src}");
+            assert_eq!(src["folder"], "…/antigravity-acp/brain");
+            assert!(!src.to_string().contains(folder), "{src}");
+
+            // Remove brain/ and confirm empty ACP-only folder picks
+            // antigravity-acp/brain without leaking the folder name.
+            std::fs::remove_dir_all(log.ancestors().nth(4).unwrap()).unwrap();
+            let (empty_acp, err) =
+                recent(Harness::Antigravity, &t3_env, 1_795_444_270, Period::Day);
+            assert!(err);
+            assert_eq!(empty_acp["unavailable"], "no_logs");
+            assert_eq!(
+                empty_acp["message"],
+                "No Antigravity logs in …/antigravity-acp/brain."
+            );
+            assert!(!empty_acp.to_string().contains(folder), "{empty_acp}");
+        }
+    }
+
+    #[test]
+    fn default_claude_override_with_symlink_or_dots_never_leaks_source_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::testing::TempDir::new("report-claude-symlink");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let target = dir.path().join("mnt/acme-corp/claude");
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, home.join(".claude")).unwrap();
+
+        // Missing projects/ under symlinked target still shows
+        // ~/.claude/projects.
+        let symlink_empty = Env {
+            home: Some(home.clone()),
+            claude_config_dir: Some(target.clone()),
+            ..Env::default()
+        };
+        let (no_logs, err) = sources(Harness::ClaudeCode, &symlink_empty, 1_795_444_270);
+        assert!(err);
+        assert_eq!(
+            no_logs["message"],
+            "No Claude Code logs in ~/.claude/projects."
+        );
+        assert!(!no_logs.to_string().contains("acme-corp"), "{no_logs}");
+
+        // Present projects/ under symlinked target and .. path both print
+        // ~/.claude/projects.
+        dir.write("mnt/acme-corp/claude/projects/p/s.jsonl", "{}");
+        let (src, err) = sources(Harness::ClaudeCode, &symlink_empty, 1_795_444_270);
+        assert!(!err, "{src}");
+        assert_eq!(src["folder"], "~/.claude/projects");
+        assert!(!src.to_string().contains("acme-corp"), "{src}");
+
+        std::fs::create_dir_all(home.join("secret-dir")).unwrap();
+        let dotted = Env {
+            home: Some(home.clone()),
+            claude_config_dir: Some(home.join("secret-dir/../.claude")),
+            ..Env::default()
+        };
+        let (dotted_src, err) = sources(Harness::ClaudeCode, &dotted, 1_795_444_270);
+        assert!(!err, "{dotted_src}");
+        assert_eq!(dotted_src["folder"], "~/.claude/projects");
+        assert!(
+            !dotted_src.to_string().contains("secret-dir"),
+            "{dotted_src}"
+        );
     }
 }

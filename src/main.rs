@@ -11,6 +11,7 @@ mod http;
 mod mcp;
 mod model;
 mod pace;
+mod profiles;
 mod providers;
 #[cfg(test)]
 mod testing;

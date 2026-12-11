@@ -219,22 +219,29 @@ pub fn droid(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
 /// or `antigravity-oauth-token` in one of the CLI's folders, which agy uses
 /// when there is no keyring and T3 Code's agy always uses. Of those it can
 /// read, the one that stays good longest counts. A locked keyring is never
-/// passed over, since agy could unlock it with a prompt.
+/// passed over, since agy could unlock it with a prompt. When `GEMINI_HOME`
+/// is isolated, only token files under it are read and the keyring is never
+/// touched.
 pub fn antigravity(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
     let bad = || Unavailable::Failed("Antigravity's stored sign-in couldn't be read.".to_owned());
     let mut logins = Vec::new();
     let mut damaged = false;
-    let missing = match keyring.find(&[("service", "gemini"), ("username", "antigravity")]) {
-        Ok(Some(raw)) => {
-            match strip_go_keyring(&raw).map(|json| antigravity_login(&json, Source::Keyring)) {
-                Some(Ok(login)) => logins.push(login),
-                _ => damaged = true,
+    let isolated = env.antigravity_isolated();
+    let missing = if isolated {
+        None
+    } else {
+        match keyring.find(&[("service", "gemini"), ("username", "antigravity")]) {
+            Ok(Some(raw)) => {
+                match strip_go_keyring(&raw).map(|json| antigravity_login(&json, Source::Keyring)) {
+                    Some(Ok(login)) => logins.push(login),
+                    _ => damaged = true,
+                }
+                None
             }
-            None
+            Ok(None) => None,
+            Err(Unavailable::KeyringMissing) => Some(Unavailable::KeyringMissing),
+            Err(other) => return Err(other),
         }
-        Ok(None) => None,
-        Err(Unavailable::KeyringMissing) => Some(Unavailable::KeyringMissing),
-        Err(other) => return Err(other),
     };
     let dirs = env.antigravity_cli_dirs();
     for dir in &dirs {
@@ -258,6 +265,15 @@ pub fn antigravity(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailabl
     }
     if damaged {
         return Err(bad());
+    }
+    if isolated {
+        let exists = env.gemini_home.as_ref().is_some_and(|dir| dir.is_dir())
+            || dirs.iter().any(|dir| dir.is_dir());
+        return Err(if exists {
+            Unavailable::NotSignedIn
+        } else {
+            Unavailable::NotInstalled
+        });
     }
     let installed = env.antigravity_dir().is_some_and(|dir| dir.is_dir())
         || dirs.iter().any(|dir| dir.is_dir())
@@ -708,9 +724,11 @@ mod tests {
     }
 
     #[test]
-    fn t3_codes_antigravity_sign_in_is_read_through_gemini_home() {
+    fn an_isolated_gemini_home_ignores_the_keyring_and_home_gemini() {
         let home = Home::new("agy-t3");
-        home.write(AGY_TOKEN, &agy_token("ya29-plain", "2026-11-21T17:40:51Z"))
+        // Newer tokens in both the keyring and ~/.gemini must be ignored when
+        // GEMINI_HOME points elsewhere.
+        home.write(AGY_TOKEN, &agy_token("ya29-plain", "2026-11-25T17:40:51Z"))
             .write(
                 "t3/profile/antigravity-acp/antigravity-oauth-token",
                 &agy_token("ya29-t3", "2026-11-23T22:42:39.129679963+01:00"),
@@ -719,13 +737,84 @@ mod tests {
             gemini_home: Some(home.0.path().join("t3/profile")),
             ..home.env()
         };
-        let none = SecretService { address: None };
-        let login = antigravity(&env, &none).unwrap();
+        let newer_keyring = MemoryKeyring::default().with(
+            &GEMINI,
+            agy_token("ya29-keyring", "2026-11-26T00:00:00Z").as_bytes(),
+        );
+        let login = antigravity(&env, &newer_keyring).unwrap();
         assert_eq!(login.token.expose(), "ya29-t3");
         assert_eq!(login.expires_at, Some(1_795_470_159));
-        // Without GEMINI_HOME, only the plain agy's folders are read.
+        assert_eq!(login.source, Source::File);
+
+        // A locked keyring must not block an isolated profile either.
+        let locked = MemoryKeyring {
+            locked: true,
+            ..MemoryKeyring::default()
+        }
+        .with(&GEMINI, b"{}");
+        assert_eq!(
+            antigravity(&env, &locked).unwrap().token.expose(),
+            "ya29-t3"
+        );
+
+        // Without GEMINI_HOME, the plain agy folder and keyring are read.
+        let none = SecretService { address: None };
         let login = antigravity(&home.env(), &none).unwrap();
         assert_eq!(login.token.expose(), "ya29-plain");
+    }
+
+    #[test]
+    fn an_isolated_gemini_home_without_a_token_never_reports_keyring_errors() {
+        let home = Home::new("agy-isolated-empty");
+        home.write(AGY_TOKEN, &agy_token("ya29-plain", "2026-11-25T00:00:00Z"))
+            .write(".gemini/antigravity/state", "");
+        let missing_dir = home.0.path().join("t3/missing");
+        let env = Env {
+            gemini_home: Some(missing_dir.clone()),
+            ..home.env()
+        };
+        let locked = MemoryKeyring {
+            locked: true,
+            ..MemoryKeyring::default()
+        }
+        .with(&GEMINI, b"{}");
+        let none = SecretService { address: None };
+        assert_eq!(
+            antigravity(&env, &locked).unwrap_err(),
+            Unavailable::NotInstalled
+        );
+        assert_eq!(
+            antigravity(&env, &none).unwrap_err(),
+            Unavailable::NotInstalled
+        );
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        assert_eq!(
+            antigravity(&env, &locked).unwrap_err(),
+            Unavailable::NotSignedIn
+        );
+        assert_eq!(
+            antigravity(&env, &none).unwrap_err(),
+            Unavailable::NotSignedIn
+        );
+    }
+
+    #[test]
+    fn factory_home_overrides_the_default_droid_folder() {
+        let home = Home::new("droid-factory-home");
+        home.write("alt/auth.v2.file", FACTORY_FILE)
+            .write("alt/auth.v2.key", FACTORY_KEY);
+        let keyring = MemoryKeyring::default();
+        assert_eq!(
+            droid(&home.env(), &keyring).unwrap_err(),
+            Unavailable::NotInstalled
+        );
+        let env = Env {
+            factory_home: Some(home.0.path().join("alt")),
+            ..home.env()
+        };
+        let login = droid(&env, &keyring).unwrap();
+        assert_eq!(login.token.expose(), JWT);
+        assert_eq!(login.source, Source::File);
     }
 
     #[test]

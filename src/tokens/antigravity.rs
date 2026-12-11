@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn t3_codes_conversations_under_gemini_home_count_too() {
+    fn an_isolated_gemini_home_reads_only_its_own_conversations() {
         let dir = TempDir::new("agy-t3-logs");
         let logs = |root: &str, id: &str| format!("{root}/brain/{id}/.system_generated/logs");
         let plain = dir.write(
@@ -173,27 +173,41 @@ mod tests {
             ),
             &step(1, 200),
         );
-        crate::tokens::tests::touch(&plain, NOW - 60);
-        crate::tokens::tests::touch(&t3, NOW);
-        let env = Env {
+        // Make ~/.gemini newer so latest_conversation proves it was excluded.
+        crate::tokens::tests::touch(&plain, NOW);
+        crate::tokens::tests::touch(&t3, NOW - 60);
+        let default_env = Env {
             home: Some(dir.path().join("home")),
-            gemini_home: Some(dir.path().join("t3")),
             ..Env::default()
         };
-        let listing = files(&env);
-        assert_eq!((listing.roots.len(), listing.files.len()), (2, 2));
+        let isolated = Env {
+            gemini_home: Some(dir.path().join("t3")),
+            ..default_env.clone()
+        };
+        let listing = files(&isolated);
+        assert_eq!((listing.roots.len(), listing.files.len()), (1, 1));
         let scan = scan_files(Harness::Antigravity, &listing.files);
-        let mut sessions: Vec<&str> = scan.events.iter().map(|e| e.session.as_str()).collect();
-        sessions.sort();
-        assert_eq!(sessions, ["c1", "t3c"]);
+        let sessions: Vec<&str> = scan.events.iter().map(|e| e.session.as_str()).collect();
+        assert_eq!(sessions, ["t3c"]);
         assert_eq!(
-            latest_conversation(&env),
+            latest_conversation(&isolated),
             Some(dir.path().join("t3/antigravity-acp/brain/t3c"))
         );
-        let (sources, error) = crate::tokens::report::sources(Harness::Antigravity, &env, NOW);
+        let (sources, error) = crate::tokens::report::sources(Harness::Antigravity, &isolated, NOW);
         assert!(!error, "{sources}");
-        assert_eq!(sources["folders"].as_array().unwrap().len(), 2);
-        assert_eq!(sources["files"], 2);
+        assert!(sources["folder"].is_string());
+        assert_eq!(sources["files"], 1);
+
+        // Without GEMINI_HOME, only ~/.gemini is read.
+        let default_listing = files(&default_env);
+        assert_eq!(
+            (default_listing.roots.len(), default_listing.files.len()),
+            (1, 1)
+        );
+        assert_eq!(
+            latest_conversation(&default_env),
+            Some(dir.path().join("home/.gemini/antigravity-cli/brain/c1"))
+        );
     }
 
     #[test]
