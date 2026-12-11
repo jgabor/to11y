@@ -2,6 +2,7 @@
 //! of it.
 
 use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::model::Harness;
@@ -18,6 +19,9 @@ pub struct Env {
     /// `GEMINI_HOME`: the Gemini folder in place of `~/.gemini`. T3 Code
     /// sets it for the agy it runs, and agy's children inherit it.
     pub gemini_home: Option<PathBuf>,
+    /// `TO11Y_PROFILES`: explicit account profiles, as comma-separated
+    /// `<harness>:<label>=<abs_path>` entries.
+    pub profiles: Option<String>,
     pub dbus_address: Option<String>,
     pub path: Option<OsString>,
     /// Set in the environment of the `agy` that to11y starts, so a to11y
@@ -80,6 +84,7 @@ impl Env {
             codex_home: dir("CODEX_HOME"),
             factory_home: dir("FACTORY_HOME"),
             gemini_home: dir("GEMINI_HOME"),
+            profiles: text("TO11Y_PROFILES"),
             dbus_address: text("DBUS_SESSION_BUS_ADDRESS"),
             path: var("PATH").filter(|value| !value.is_empty()),
             no_agy: var("TO11Y_NO_AGY").is_some_and(|value| !value.is_empty()),
@@ -135,30 +140,30 @@ impl Env {
             .or_else(|| self.in_home(".factory"))
     }
 
+    pub fn gemini_dir(&self) -> Option<PathBuf> {
+        self.gemini_home.clone().or_else(|| self.in_home(".gemini"))
+    }
+
     pub fn antigravity_dir(&self) -> Option<PathBuf> {
-        self.in_home(".gemini/antigravity")
+        self.gemini_dir().map(|dir| dir.join("antigravity"))
     }
 
     /// Whether Antigravity is pointed at a `GEMINI_HOME` other than
     /// `~/.gemini`, isolating it from the standalone sign-in, keyring,
     /// and logs.
     pub fn antigravity_isolated(&self) -> bool {
-        self.gemini_home
-            .as_ref()
-            .is_some_and(|dir| self.in_home(".gemini").as_ref() != Some(dir))
+        self.gemini_home.as_ref().is_some_and(|dir| {
+            self.in_home(".gemini")
+                .is_none_or(|default| !dir.components().eq(default.components()))
+        })
     }
 
     /// Where the Antigravity CLI keeps its conversations, and its sign-in
     /// when it doesn't use the keyring: `antigravity-cli`, and
     /// `antigravity-acp` for agy run as an ACP agent, as T3 Code runs it.
-    /// When `GEMINI_HOME` is isolated, only folders under it are returned.
+    /// Uses `GEMINI_HOME` when set, else `~/.gemini`.
     pub fn antigravity_cli_dirs(&self) -> Vec<PathBuf> {
-        let root = if self.antigravity_isolated() {
-            self.gemini_home.clone()
-        } else {
-            self.in_home(".gemini")
-        };
-        let Some(gemini) = root else {
+        let Some(gemini) = self.gemini_dir() else {
             return Vec::new();
         };
         ["antigravity-cli", "antigravity-acp"]
@@ -173,23 +178,28 @@ impl Env {
             Harness::ClaudeCode => self.claude_dir(),
             Harness::Codex => self.codex_dir(),
             Harness::Droid => self.factory_dir(),
-            Harness::Antigravity => self.gemini_home.clone().or_else(|| self.in_home(".gemini")),
+            Harness::Antigravity => self.gemini_dir(),
         }
     }
 
-    /// The cache key for `harness`: its name for the default home folder,
-    /// or its name and a hash of the overridden profile folder.
+    /// A privacy-safe cache key for `harness`. Default directories use the
+    /// plain harness name; non-default overrides add an FNV-1a hash of the
+    /// directory path so accounts never share a cache file.
     pub fn cache_key(&self, harness: Harness) -> String {
         let Some(path) = self.profile_dir(harness) else {
             return harness.name().to_owned();
         };
-        if self.default_dir(harness).as_ref() == Some(&path) {
+        let normalized: PathBuf = path.components().collect();
+        if self
+            .default_dir(harness)
+            .is_some_and(|default| normalized.components().eq(default.components()))
+        {
             return harness.name().to_owned();
         }
         format!(
             "{}-{:016x}",
             harness.name(),
-            fnv1a_64(path.as_os_str().as_encoded_bytes())
+            fnv1a_64(normalized.as_os_str().as_bytes())
         )
     }
 
@@ -230,8 +240,10 @@ impl Env {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+/// 64-bit FNV-1a hash, used for opaque cache keys and disambiguated profile
+/// labels.
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -272,11 +284,13 @@ mod tests {
             ("CODEX_HOME", "/x"),
             ("FACTORY_HOME", "/f"),
             ("XDG_CACHE_HOME", "/cache"),
+            ("TO11Y_PROFILES", "codex:work=/w"),
         ]);
         assert_eq!(env.claude_dir(), Some("/c".into()));
         assert_eq!(env.codex_dir(), Some("/x".into()));
         assert_eq!(env.factory_dir(), Some("/f".into()));
         assert_eq!(env.cache_dir(), Some("/cache/to11y".into()));
+        assert_eq!(env.profiles.as_deref(), Some("codex:work=/w"));
     }
 
     #[test]
@@ -308,6 +322,7 @@ mod tests {
         );
         let t3 = env(&[("HOME", "/home/u"), ("GEMINI_HOME", "/t3/profile")]);
         assert!(t3.antigravity_isolated());
+        assert_eq!(t3.antigravity_dir(), Some("/t3/profile/antigravity".into()));
         assert_eq!(
             t3.antigravity_cli_dirs(),
             [
@@ -315,7 +330,7 @@ mod tests {
                 PathBuf::from("/t3/profile/antigravity-acp"),
             ]
         );
-        let same = env(&[("HOME", "/home/u"), ("GEMINI_HOME", "/home/u/.gemini")]);
+        let same = env(&[("HOME", "/home/u"), ("GEMINI_HOME", "/home/u/.gemini/")]);
         assert!(!same.antigravity_isolated());
         assert_eq!(
             same.antigravity_cli_dirs(),
@@ -348,10 +363,10 @@ mod tests {
         }
         let explicit_default = env(&[
             ("HOME", "/home/u"),
-            ("CLAUDE_CONFIG_DIR", "/home/u/.claude"),
-            ("CODEX_HOME", "/home/u/.codex"),
-            ("FACTORY_HOME", "/home/u/.factory"),
-            ("GEMINI_HOME", "/home/u/.gemini"),
+            ("CLAUDE_CONFIG_DIR", "/home/u/.claude/"),
+            ("CODEX_HOME", "/home/u/.codex/"),
+            ("FACTORY_HOME", "/home/u/.factory/"),
+            ("GEMINI_HOME", "/home/u/.gemini/"),
         ]);
         for harness in Harness::ALL {
             assert_eq!(explicit_default.cache_key(harness), harness.name());
@@ -363,6 +378,14 @@ mod tests {
             ("FACTORY_HOME", "/profiles/secret-work/factory"),
             ("GEMINI_HOME", "/profiles/secret-work/gemini"),
         ]);
+        let a_slash = env(&[
+            ("HOME", "/home/u"),
+            ("CODEX_HOME", "/profiles/secret-work/codex/"),
+        ]);
+        assert_eq!(
+            a.cache_key(Harness::Codex),
+            a_slash.cache_key(Harness::Codex)
+        );
         let b = env(&[
             ("HOME", "/home/u"),
             ("CLAUDE_CONFIG_DIR", "/profiles/other/claude"),

@@ -176,10 +176,13 @@ mod tests {
         // Make ~/.gemini newer so latest_conversation proves it was excluded.
         crate::tokens::tests::touch(&plain, NOW);
         crate::tokens::tests::touch(&t3, NOW - 60);
-        let isolated = Env {
+        let default_env = Env {
             home: Some(dir.path().join("home")),
-            gemini_home: Some(dir.path().join("t3")),
             ..Env::default()
+        };
+        let isolated = Env {
+            gemini_home: Some(dir.path().join("t3")),
+            ..default_env.clone()
         };
         let listing = files(&isolated);
         assert_eq!((listing.roots.len(), listing.files.len()), (1, 1));
@@ -196,14 +199,13 @@ mod tests {
         assert_eq!(sources["files"], 1);
 
         // Without GEMINI_HOME, only ~/.gemini is read.
-        let default = Env {
-            home: Some(dir.path().join("home")),
-            ..Env::default()
-        };
-        let listing = files(&default);
-        assert_eq!((listing.roots.len(), listing.files.len()), (1, 1));
+        let default_listing = files(&default_env);
         assert_eq!(
-            latest_conversation(&default),
+            (default_listing.roots.len(), default_listing.files.len()),
+            (1, 1)
+        );
+        assert_eq!(
+            latest_conversation(&default_env),
             Some(dir.path().join("home/.gemini/antigravity-cli/brain/c1"))
         );
     }

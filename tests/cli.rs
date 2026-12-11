@@ -336,5 +336,280 @@ fn help_lists_the_commands() {
         assert_eq!(out.status.code(), Some(0));
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("to11y <tool> [options]"), "{text}");
+        assert!(text.contains("--profile"), "{text}");
     }
+}
+
+#[test]
+fn single_account_default_omits_profile_and_lists_four_harnesses() {
+    let sandbox = Sandbox::new("cli-single-profile").with_logs("planted-session-claude");
+    let single = json_line(&run(
+        &sandbox,
+        &["usage_limits", "--harness", "claude-code"],
+    ));
+    assert!(single.get("profile").is_none(), "{single}");
+
+    let all_limits = json_line(&run(&sandbox, &["usage_limits_all_harnesses"]));
+    let rows = all_limits["harnesses"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row.get("profile").is_none()));
+
+    let all_tokens = json_line(&run(&sandbox, &["token_usage_all_harnesses"]));
+    let rows = all_tokens["harnesses"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row.get("profile").is_none()));
+}
+
+#[test]
+fn explicit_profiles_isolate_limits_tokens_and_cache() {
+    let sandbox = Sandbox::new("cli-multi-explicit")
+        .own_fixtures()
+        .with_logs("planted-session-claude");
+    let work_dir = sandbox.root().join("secret-work-claude-dir");
+    sandbox.write(
+        "secret-work-claude-dir/.credentials.json",
+        r#"{"claudeAiOauth":{"accessToken":"secret-work-tok","subscriptionType":"pro"}}"#,
+    );
+    let work_log = sandbox.write(
+        "secret-work-claude-dir/projects/p/work.jsonl",
+        r#"{"type":"assistant","timestamp":"2026-11-23T14:00:00Z","sessionId":"secret-work-session","message":{"id":"mw1","model":"claude-opus-5-5","usage":{"input_tokens":400,"output_tokens":100}},"requestId":"rw1"}"#,
+    );
+    // Keep mtime at fixture time so the 24h scan includes it.
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_444_270);
+    std::fs::File::options()
+        .append(true)
+        .open(&work_log)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+    sandbox.fixture(
+        "claude-code--work.json",
+        r#"{"five_hour":{"utilization":42.0,"resets_at":"2026-11-23T17:00:00Z"},"seven_day":{"utilization":77.0,"resets_at":"2026-11-30T09:59:59Z"}}"#,
+    );
+    let sandbox = sandbox.env(
+        "TO11Y_PROFILES",
+        format!("claude-code:work={}", work_dir.display()),
+    );
+
+    let default_limits = json_line(&run(
+        &sandbox,
+        &[
+            "usage_limits",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "default",
+        ],
+    ));
+    assert_eq!(default_limits["profile"], "default");
+    assert_eq!(default_limits["windows"][0]["used_percent"], 6);
+
+    let work_limits = json_line(&run(
+        &sandbox,
+        &["usage_limits", "--harness", "claude-code", "--profile=work"],
+    ));
+    assert_eq!(work_limits["profile"], "work");
+    assert_eq!(work_limits["windows"][0]["used_percent"], 42);
+
+    let all_limits = json_line(&run(&sandbox, &["usage_limits_all_harnesses"]));
+    let rows = all_limits["harnesses"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        (rows[0]["harness"].as_str(), rows[0]["profile"].as_str()),
+        (Some("claude-code"), Some("default"))
+    );
+    assert_eq!(
+        (rows[1]["harness"].as_str(), rows[1]["profile"].as_str()),
+        (Some("claude-code"), Some("work"))
+    );
+    assert_eq!(rows[0]["scopes"][0]["used_percent"], 6);
+    assert_eq!(rows[1]["scopes"][0]["used_percent"], 77);
+    assert!(rows[2].get("profile").is_none());
+
+    let default_tokens = json_line(&run(
+        &sandbox,
+        &[
+            "token_usage_recent",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "default",
+        ],
+    ));
+    let work_tokens = json_line(&run(
+        &sandbox,
+        &[
+            "token_usage_recent",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "work",
+        ],
+    ));
+    assert_eq!(default_tokens["profile"], "default");
+    assert_eq!(work_tokens["profile"], "work");
+    assert_eq!(default_tokens["tokens"]["total"], 256_974);
+    assert_eq!(work_tokens["tokens"]["total"], 500);
+
+    let all_tokens = json_line(&run(&sandbox, &["token_usage_all_harnesses"]));
+    let token_rows = all_tokens["harnesses"].as_array().unwrap();
+    assert_eq!(token_rows.len(), 5);
+    assert_eq!(token_rows[0]["profile"], "default");
+    assert_eq!(token_rows[0]["tokens"]["total"], 256_974);
+    assert_eq!(token_rows[1]["profile"], "work");
+    assert_eq!(token_rows[1]["tokens"]["total"], 500);
+
+    // Unknown profile exits 1 and lists available profiles.
+    let bad = run(
+        &sandbox,
+        &[
+            "usage_limits",
+            "--harness",
+            "claude-code",
+            "--profile",
+            "nope",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_json = json_line(&bad);
+    assert!(
+        bad_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("default, work"),
+        "{bad_json}"
+    );
+
+    // *_all_harnesses rejects --profile with exit status 2.
+    let bad_cli = run(
+        &sandbox,
+        &["usage_limits_all_harnesses", "--profile", "work"],
+    );
+    assert_eq!(bad_cli.status.code(), Some(2));
+
+    // Privacy: secrets and directory paths never reach outputs or cache files.
+    let mut texts = vec![
+        default_limits.to_string(),
+        work_limits.to_string(),
+        all_limits.to_string(),
+        default_tokens.to_string(),
+        work_tokens.to_string(),
+        all_tokens.to_string(),
+    ];
+    let cache_dir = sandbox.root().join("cache/to11y");
+    let mut cache_files = Vec::new();
+    for entry in std::fs::read_dir(&cache_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        cache_files.push(name.clone());
+        texts.push(name);
+        texts.push(std::fs::read_to_string(entry.path()).unwrap());
+    }
+    assert!(cache_files.iter().any(|name| name == "claude-code.json"));
+    assert!(
+        cache_files
+            .iter()
+            .any(|name| name.starts_with("claude-code-") && name.ends_with(".json"))
+    );
+    for text in &texts {
+        for secret in [
+            "secret-work-claude-dir",
+            "secret-work-tok",
+            "secret-work-session",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked in {text}");
+        }
+    }
+}
+
+#[test]
+fn t3_code_antigravity_providers_are_discovered_and_isolated() {
+    let sandbox = Sandbox::new("cli-multi-t3").own_fixtures();
+    let base = "home/.t3/userdata/providers/antigravity";
+    let step = |input: u64| {
+        format!(
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-23T14:31:10Z","model":"gemini-4-argon","content":"hi","input_tokens":{input},"cache_read_tokens":0,"output_tokens":50}}"#
+        )
+    };
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_444_270);
+    for (folder, input) in [("4ffd129e29358337", 100), ("99aabbccddeeff00", 500)] {
+        let log = sandbox.write(
+            &format!(
+                "{base}/{folder}/antigravity-acp/brain/c1/.system_generated/logs/transcript_full.jsonl"
+            ),
+            &step(input),
+        );
+        std::fs::File::options()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+    let agy_fixture = |remaining: f64| {
+        json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [{
+                    "window": "5h",
+                    "remainingFraction": remaining,
+                    "resetTime": "2026-11-23T18:31:10Z"
+                }]
+            }]
+        })
+        .to_string()
+    };
+    sandbox.fixture("antigravity--t3-4ffd12.json", &agy_fixture(0.8));
+    sandbox.fixture("antigravity--t3-99aabb.json", &agy_fixture(0.1));
+
+    let active_dir = sandbox.root().join(format!("{base}/99aabbccddeeff00"));
+    let sandbox = sandbox.env("GEMINI_HOME", &active_dir);
+
+    // Without --profile, the active GEMINI_HOME profile is selected.
+    let active = json_line(&run(
+        &sandbox,
+        &["usage_limits", "--harness", "antigravity"],
+    ));
+    assert_eq!(active["profile"], "t3-99aabb");
+    assert_eq!(active["windows"][0]["used_percent"], 90);
+
+    let other = json_line(&run(
+        &sandbox,
+        &[
+            "usage_limits",
+            "--harness",
+            "antigravity",
+            "--profile",
+            "t3-4ffd12",
+        ],
+    ));
+    assert_eq!(other["profile"], "t3-4ffd12");
+    assert_eq!(other["windows"][0]["used_percent"], 20);
+
+    // No ~/.gemini/antigravity* dir exists, so no bogus "default" row appears.
+    let all = json_line(&run(&sandbox, &["usage_limits_all_harnesses"]));
+    let agy_rows: Vec<&Value> = all["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["harness"] == "antigravity")
+        .collect();
+    assert_eq!(agy_rows.len(), 2);
+    assert_eq!(agy_rows[0]["profile"], "t3-4ffd12");
+    assert_eq!(agy_rows[0]["scopes"][0]["used_percent"], 20);
+    assert_eq!(agy_rows[1]["profile"], "t3-99aabb");
+    assert_eq!(agy_rows[1]["scopes"][0]["used_percent"], 90);
+
+    let all_tokens = json_line(&run(&sandbox, &["token_usage_all_harnesses"]));
+    let agy_tokens: Vec<&Value> = all_tokens["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["harness"] == "antigravity")
+        .collect();
+    assert_eq!(agy_tokens.len(), 2);
+    assert_eq!(agy_tokens[0]["profile"], "t3-4ffd12");
+    assert_eq!(agy_tokens[0]["tokens"]["total"], 150);
+    assert_eq!(agy_tokens[1]["profile"], "t3-99aabb");
+    assert_eq!(agy_tokens[1]["tokens"]["total"], 550);
 }

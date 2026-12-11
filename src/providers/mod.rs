@@ -50,11 +50,18 @@ impl From<Unavailable> for Failure {
 }
 
 /// The harness's current limits, from its provider.
-pub fn fetch(harness: Harness, cx: &Context, now: i64) -> Result<Snapshot, Failure> {
+fn fetch(
+    harness: Harness,
+    profile: Option<&str>,
+    cx: &Context,
+    now: i64,
+) -> Result<Snapshot, Failure> {
     #[cfg(debug_assertions)]
     if let Some(dir) = &cx.env.fixtures {
-        return fixture(harness, dir, now);
+        return fixture(harness, profile, dir, now);
     }
+    #[cfg(not(debug_assertions))]
+    let _ = profile;
     match harness {
         Harness::ClaudeCode => claude::fetch(cx, now),
         Harness::Codex => codex::fetch(cx, now),
@@ -76,18 +83,31 @@ pub fn saved(harness: Harness, env: &Env, now: i64) -> Option<Snapshot> {
 
 /// `fetch`, given up on after `deadline`. A fetch that is given up on
 /// finishes on its own thread, within its own timeouts, and is ignored.
+#[cfg(test)]
 pub fn fetch_within(
     harness: Harness,
     cx: &Context,
     now: i64,
     deadline: Duration,
 ) -> Result<Snapshot, Failure> {
+    fetch_profile_within(harness, None, cx, now, deadline)
+}
+
+/// Like `fetch_within`, passing the profile name for debug fixture lookup.
+pub fn fetch_profile_within(
+    harness: Harness,
+    profile: Option<&str>,
+    cx: &Context,
+    now: i64,
+    deadline: Duration,
+) -> Result<Snapshot, Failure> {
     let (send, receive) = mpsc::channel();
     let cx = cx.clone();
+    let profile = profile.map(str::to_owned);
     let spawned = std::thread::Builder::new()
         .name(format!("fetch-{}", harness.name()))
         .spawn(move || {
-            let _ = send.send(fetch(harness, &cx, now));
+            let _ = send.send(fetch(harness, profile.as_deref(), &cx, now));
         });
     if spawned.is_err() {
         return Err(Unavailable::Failed("to11y couldn't start a thread.".to_owned()).into());
@@ -161,13 +181,24 @@ fn error_status(body: &[u8]) -> Option<String> {
     .then(|| word.to_owned())
 }
 
-/// `<dir>/<harness>.json` parsed as the provider's answer. A missing file
-/// is a harness that isn't installed, and `{"to11y_unavailable": ...}`
-/// stands for any other reason. `"to11y_delay_ms"` makes the answer slow,
-/// so tests can cancel a call while it runs.
+/// `<dir>/<harness>--<profile>.json` (for a non-default profile, when it
+/// exists) or `<dir>/<harness>.json`, parsed as the provider's answer. A
+/// missing file is a harness that isn't installed, and
+/// `{"to11y_unavailable": ...}` stands for any other reason.
+/// `"to11y_delay_ms"` makes the answer slow, so tests can cancel a call
+/// while it runs.
 #[cfg(debug_assertions)]
-fn fixture(harness: Harness, dir: &std::path::Path, now: i64) -> Result<Snapshot, Failure> {
-    let path = dir.join(format!("{}.json", harness.name()));
+fn fixture(
+    harness: Harness,
+    profile: Option<&str>,
+    dir: &std::path::Path,
+    now: i64,
+) -> Result<Snapshot, Failure> {
+    let path = profile
+        .filter(|name| *name != "default")
+        .map(|name| dir.join(format!("{}--{name}.json", harness.name())))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| dir.join(format!("{}.json", harness.name())));
     let bad = || {
         Failure::from(Unavailable::Failed(format!(
             "{} is a bad fixture.",

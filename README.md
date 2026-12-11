@@ -49,11 +49,30 @@ For the Antigravity IDE, add `"to11y": { "command": "to11y" }` under
 
 ```sh
 to11y usage_limits --harness claude-code
+to11y usage_limits --harness claude-code --profile work
 to11y token_usage_recent --harness codex --period 7d --pretty
 ```
 
 Run `to11y tools` to list the tools, and `to11y --help` for options and exit
 codes.
+
+## Multiple accounts
+
+to11y can report more than one account per harness:
+
+- Set `TO11Y_PROFILES` to comma-separated `<harness>:<label>=<path>` entries,
+  such as `claude-code:work=/home/u/.claude-work,codex:alt=/home/u/.codex-alt`.
+  Labels are 1 to 32 lowercase letters, digits, `-`, or `_`, starting with a
+  letter or digit, and not `default`.
+- T3 Code Antigravity provider folders under
+  `~/.t3/userdata/providers/antigravity/` are discovered automatically with
+  opaque `t3-<6hex>` labels. An explicit `TO11Y_PROFILES` entry for the same
+  folder replaces the auto-discovered label.
+- Pass `profile` (or `--profile NAME` on the command line) to select one
+  account. Without it, to11y uses the active directory for the harness.
+- `usage_limits_all_harnesses` and `token_usage_all_harnesses` include one row
+  per profile. Results carry a `profile` field only when a harness has more
+  than one profile or uses a non-default one.
 
 ## Stale results
 
@@ -61,9 +80,9 @@ When to11y can't check a harness but has an older reading, a limit tool
 still answers, and its result says so. Read `stale` first:
 
 - Without `stale`, the result is current.
-- With `stale`, the top level holds only `harness` and `stale`. The values
-  from the older reading are under `last_known`, with their `age`, so none
-  of them passes for a current one.
+- With `stale`, the top level holds only `harness`, `profile` (when
+  applicable), and `stale`. The values from the older reading are under
+  `last_known`, with their `age`, so none of them passes for a current one.
 - `rate_limit_status` also gives `"blocked": "unknown"`, and each scope
   `"blocked": null`. `usage_limits_all_harnesses` does the same for each
   stale harness.
@@ -85,17 +104,20 @@ still answers, and its result says so. Read `stale` first:
 ## Privacy and caching
 
 to11y uses each agent's existing sign-in and local logs, follows
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `GEMINI_HOME`, and calls each
-provider's usage endpoint. The endpoints are undocumented and can change
-without notice.
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `FACTORY_HOME`, and `GEMINI_HOME`, and
+calls each provider's usage endpoint. The endpoints are undocumented and can
+change without notice.
 
-to11y never refreshes or writes a sign-in, with one exception: when
-Antigravity's token has expired, it runs `agy -p /usage`, which renews it. It
+to11y never refreshes or writes a sign-in, with one exception: when the
+default Antigravity token has expired, it runs `agy -p /usage`, which renews
+it. For an isolated `GEMINI_HOME` profile, plain `agy` ignores `GEMINI_HOME`,
+so to11y skips renewal and reports `sign_in_expired` or `sign_in_refused`. It
 never unlocks the keyring, so it never shows a prompt.
 
 No token, email, account id, session id, file path, or message text appears
-in results, logs, or the cache. The last reading of each harness is cached in
-`~/.cache/to11y/` and reused for a minute, or 5 minutes for Claude Code.
+in results, logs, or the cache. The last reading of each account is cached in
+`~/.cache/to11y/` (with a hashed suffix for non-default profiles) and reused
+for a minute, or 5 minutes for Claude Code.
 
 ## Budgets
 
@@ -104,7 +126,7 @@ in results, logs, or the cache. The last reading of each harness is cached in
 | Handshake, including process start | under 10 ms | 0.18 ms |
 | Binary | under 5 MB | 4.1 MB |
 | Memory after `usage_limits_all_harnesses` | under 10 MB | 3.7 MB |
-| `tools/list` | under 2,200 tokens | about 1,900 (7,629 bytes) |
+| `tools/list` | under 2,200 tokens | about 2,140 (8,554 bytes) |
 | `token_usage_recent`, 7 days of Claude Code | under 500 ms | 158 ms |
 | 30 days of Claude Code logs | under 5 s | 4.3 s for 5.2 GB |
 | Memory during that scan | under 64 MB | 35 MB |

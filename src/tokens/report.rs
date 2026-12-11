@@ -71,20 +71,25 @@ pub fn by_project(harness: Harness, env: &Env, now: i64, period: Period) -> Answ
 }
 
 pub fn all_harnesses(env: &Env, now: i64, period: Period) -> Answer {
-    let rows: Vec<Value> = Harness::ALL
-        .iter()
-        .map(|&harness| {
-            let (answer, _) = recent(harness, env, now, period);
+    let mut rows = Vec::new();
+    for harness in Harness::ALL {
+        let profiles = crate::profiles::list(env, harness);
+        let multi = profiles.len() > 1;
+        for profile in profiles {
+            let (answer, _) = recent(harness, &profile.env, now, period);
             let mut row = Map::new();
             row.insert("harness".to_owned(), json!(harness.name()));
+            if multi || profile.name != "default" {
+                row.insert("profile".to_owned(), json!(profile.name));
+            }
             for key in ["tokens", "unavailable"] {
                 if let Some(value) = answer.get(key) {
                     row.insert(key.to_owned(), value.clone());
                 }
             }
-            Value::Object(row)
-        })
-        .collect();
+            rows.push(Value::Object(row));
+        }
+    }
     (json!({ "period": period.name(), "harnesses": rows }), false)
 }
 
@@ -532,10 +537,12 @@ fn display_path(path: &Path, env: &Env) -> String {
 }
 
 /// A run of 12 or more letters and digits with at least 4 digits, as in a
-/// UUID's last group, a hash, or a ULID.
+/// UUID's last group, a hash, or a ULID, or an email-like segment.
 fn looks_like_id(part: &str) -> bool {
-    part.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|run| run.len() >= 12 && run.chars().filter(char::is_ascii_digit).count() >= 4)
+    part.contains('@')
+        || part
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|run| run.len() >= 12 && run.chars().filter(char::is_ascii_digit).count() >= 4)
 }
 
 #[cfg(test)]

@@ -16,7 +16,8 @@ budgets.
 | `src/tools.rs` | The seventeen tools, their arguments, harness detection, result shapes |
 | `src/model.rs` | `Harness`, `Window`, `Snapshot`, `Credits`, `Unavailable` |
 | `src/pace.rs` | Pacing and scope rollups, pure functions of a window and `now` |
-| `src/cache.rs` | The per-harness file cache, single flight, last good reading |
+| `src/profiles.rs` | Multiple accounts per harness: `TO11Y_PROFILES`, T3 Code discovery, selection |
+| `src/cache.rs` | The per-profile file cache, single flight, last good reading |
 | `src/creds.rs` | Reading stored sign-ins, the `Keyring` trait, Droid's decrypt, JWT expiry |
 | `src/providers/` | One module per harness: `fetch`, a pure `parse(json, now)`, and for Claude Code and Codex the harness's own `saved` reading |
 | `src/http.rs` | HTTPS over HTTP/1.1 with rustls |

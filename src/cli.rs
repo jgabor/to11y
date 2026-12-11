@@ -27,6 +27,7 @@ Usage:
 Options for a tool:
   --harness NAME  claude-code, codex, droid, or antigravity. Defaults to
                   TO11Y_HARNESS. The *_all_harnesses tools take none.
+  --profile NAME  Account profile. Defaults to the active one.
   --period P      5h, 24h, 7d, or 30d, for the token tools. Defaults to 24h.
   --pretty        Indent the JSON.
 
@@ -76,7 +77,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             })
         }
         tool if tools::exists(tool) => {
-            let (arguments, pretty, help) = flags(rest, &["harness", "period", "pretty"])?;
+            let (arguments, pretty, help) =
+                flags(rest, &["harness", "profile", "period", "pretty"])?;
             if help {
                 return Ok(Command::Help);
             }
@@ -269,10 +271,18 @@ mod tests {
     #[test]
     fn a_flag_takes_its_value_after_a_space_or_an_equals_sign() {
         let (tool, arguments, pretty) =
-            run_of("token_usage_recent --harness codex --period=7d --pretty");
+            run_of("token_usage_recent --harness codex --profile=work --period=7d --pretty");
         assert_eq!(tool, "token_usage_recent");
-        assert_eq!(arguments, json!({"harness": "codex", "period": "7d"}));
+        assert_eq!(
+            arguments,
+            json!({"harness": "codex", "profile": "work", "period": "7d"})
+        );
         assert!(pretty);
+        let (_, arguments, _) = run_of("usage_limits --harness claude-code --profile alt");
+        assert_eq!(
+            arguments,
+            json!({"harness": "claude-code", "profile": "alt"})
+        );
         let (_, arguments, pretty) = run_of("usage_limits_all_harnesses");
         assert_eq!((arguments, pretty), (json!({}), false));
     }
