@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::creds::KeychainState;
 use crate::model::Harness;
 use crate::time;
 
@@ -28,6 +29,11 @@ pub struct Env {
     /// instead, and a value that isn't an absolute path means no Keychain,
     /// so tests never reach the real one.
     pub security: Option<PathBuf>,
+    /// Whether the Keychain is unlocked and the session can show a dialog,
+    /// in place of asking the Security framework. Only debug builds read
+    /// it, from `TO11Y_KEYCHAIN_STATE`, and only beside a `TO11Y_SECURITY`
+    /// stand-in, so the real `security` always follows the framework.
+    pub keychain_state: Option<KeychainState>,
     /// `USER`: the login name, which Claude Code files its Keychain item
     /// under.
     pub user: Option<String>,
@@ -68,6 +74,7 @@ impl Env {
         let replaced = cfg!(debug_assertions) && std::env::var_os("TO11Y_SECURITY").is_some();
         if cfg!(target_os = "macos") && !replaced {
             env.security = Some(PathBuf::from("/usr/bin/security"));
+            env.keychain_state = None;
         }
         env.cwd = std::env::current_dir().ok();
         env.started = Some(env.now());
@@ -99,6 +106,7 @@ impl Env {
             profiles: text("TO11Y_PROFILES"),
             dbus_address: text("DBUS_SESSION_BUS_ADDRESS"),
             security: None,
+            keychain_state: None,
             user: text("USER"),
             path: var("PATH").filter(|value| !value.is_empty()),
             no_agy: var("TO11Y_NO_AGY").is_some_and(|value| !value.is_empty()),
@@ -117,6 +125,8 @@ impl Env {
             env.now = text("TO11Y_NOW").and_then(|value| time::parse(&value));
             env.fixtures = dir("TO11Y_FIXTURES");
             env.security = dir("TO11Y_SECURITY");
+            env.keychain_state =
+                text("TO11Y_KEYCHAIN_STATE").and_then(|value| KeychainState::parse(&value));
         }
         env
     }
@@ -573,6 +583,28 @@ mod tests {
         assert_eq!(stub.security, Some("/stub/security".into()));
         assert_eq!(stub.user.as_deref(), Some("u"));
         assert_eq!(env(&[("TO11Y_SECURITY", "none")]).security, None);
+    }
+
+    #[test]
+    fn to11y_keychain_state_stands_in_for_the_security_framework() {
+        let state = |value: &str| env(&[("TO11Y_KEYCHAIN_STATE", value)]).keychain_state;
+        assert_eq!(env(&[]).keychain_state, None);
+        assert_eq!(
+            state("locked,graphic"),
+            Some(KeychainState {
+                unlocked: Some(false),
+                graphic: Some(true),
+            })
+        );
+        assert_eq!(
+            state("unlocked"),
+            Some(KeychainState {
+                unlocked: Some(true),
+                graphic: None,
+            })
+        );
+        assert_eq!(state("no-graphic").unwrap().graphic, Some(false));
+        assert_eq!(state("locked,ajar"), None);
     }
 
     #[test]

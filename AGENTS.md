@@ -18,7 +18,7 @@ budgets.
 | `src/pace.rs` | Pacing and scope rollups, pure functions of a window and `now` |
 | `src/profiles.rs` | Multiple accounts per harness: `TO11Y_PROFILES`, T3 Code discovery, selection |
 | `src/cache.rs` | The per-profile file cache, single flight, last good reading |
-| `src/creds.rs` | Reading stored sign-ins, the `Keyring` trait, the macOS Keychain through `security`, Droid's decrypt, JWT expiry |
+| `src/creds.rs` | Reading stored sign-ins, the `Keyring` trait, the macOS Keychain through `security` after the Security framework says it is unlocked, Droid's decrypt, JWT expiry |
 | `src/providers/` | One module per harness: `fetch`, a pure `parse(json, now)`, and for Claude Code and Codex the harness's own `saved` reading |
 | `src/http.rs` | HTTPS over HTTP/1.1 with rustls |
 | `src/dbus.rs` | The Secret Service lookup over D-Bus |
@@ -61,13 +61,19 @@ budgets.
   ids never leave the process, and no tool result or log line names a file
   path or quotes message text.
 - Never trigger a keyring unlock prompt. A locked item is `KeyringLocked`.
-  On macOS, read the Keychain only by running `security`, and only items a
-  harness stored with it. Any other read raises a dialog.
+  On macOS, read Keychain items only by running `security`, and only items
+  a harness stored with it. Any other read raises a dialog. Never start
+  `security` on a locked keychain where a dialog can show: on a locked
+  login keychain in a desktop session it asks to unlock instead of
+  exiting. The Security framework calls that read no item,
+  `SecKeychainGetStatus` and `SessionGetInfo`, are allowed, and `find`
+  asks them first.
 - Server mode: only MCP messages go to stdout, one per line. Command line:
   one JSON document on stdout. Logs and usage errors go to stderr.
-- `TO11Y_NOW`, `TO11Y_FIXTURES`, and `TO11Y_SECURITY` are read only in
-  debug builds. Release builds must never serve fixture data or run a
-  stand-in for `security`.
+- `TO11Y_NOW`, `TO11Y_FIXTURES`, `TO11Y_SECURITY`, and
+  `TO11Y_KEYCHAIN_STATE` are read only in debug builds. Release builds must
+  never serve fixture data, run a stand-in for `security`, or take the
+  Keychain's lock state from anywhere but the Security framework.
 - Write our own code when a crate would bring much more than the job needs,
   and check it against an oracle its author didn't write: httparse for HTTP,
   jiff for time, the base64 crate, zbus for D-Bus, and rmcp for MCP. TLS and
