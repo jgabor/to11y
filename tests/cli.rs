@@ -251,6 +251,14 @@ esac"#,
     assert_eq!(antigravity["signed_in"], false, "{antigravity}");
     assert_eq!(antigravity["reason"], "keyring_locked");
     assert_eq!(status("droid")["reason"], "not_installed");
+    // `security` exits 36 over SSH, where agy signs in from its token file.
+    sandbox.write(
+        "home/.gemini/antigravity-cli/antigravity-oauth-token",
+        r#"{"token":{"access_token":"ya29-file","expiry":"2026-11-23T15:31:10Z"}}"#,
+    );
+    let antigravity = status("antigravity");
+    assert_eq!(antigravity["signed_in"], true, "{antigravity}");
+    assert_eq!(antigravity["source"], "file");
 }
 
 #[test]

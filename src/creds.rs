@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,13 @@ pub trait Keyring: Send + Sync {
     fn keychain(&self) -> bool {
         false
     }
+
+    /// Whether the keyring was locked in a session that can't show an
+    /// unlock prompt, as a Mac's Keychain is over SSH. Nothing run there
+    /// can raise one.
+    fn no_prompt(&self) -> bool {
+        false
+    }
 }
 
 /// The Secret Service on the session bus. It never unlocks anything, so it
@@ -119,6 +127,8 @@ pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Keychain {
     pub program: PathBuf,
     pub timeout: Duration,
+    /// Set once `security` says the session allows no prompt.
+    pub no_prompt: AtomicBool,
 }
 
 impl Keyring for Keychain {
@@ -128,8 +138,9 @@ impl Keyring for Keychain {
     /// left out when it isn't given.
     ///
     /// `security` exits 44 for no such item, and 36 or 152 when the
-    /// keychain is locked. One that doesn't answer is waiting on a dialog,
-    /// so it is stopped and counts as locked too.
+    /// keychain is locked: 36 in a session that can't show a prompt, such
+    /// as SSH, and 152 in a desktop session. One that doesn't answer is
+    /// waiting on a dialog, so it is stopped and counts as locked too.
     fn find(&self, attributes: &[(&str, &str)]) -> Result<Option<Vec<u8>>, Unavailable> {
         let value = |names: &[&str]| {
             attributes
@@ -187,9 +198,17 @@ impl Keyring for Keychain {
                 Ok(Some(secret))
             }
             Some(44) => Ok(None),
-            Some(36 | 152) => Err(Unavailable::KeyringLocked),
+            Some(36) => {
+                self.no_prompt.store(true, Ordering::Relaxed);
+                Err(Unavailable::KeyringLocked)
+            }
+            Some(152) => Err(Unavailable::KeyringLocked),
             _ => Err(failed(&format!("failed with {status}"))),
         }
+    }
+
+    fn no_prompt(&self) -> bool {
+        self.no_prompt.load(Ordering::Relaxed)
     }
 
     fn keychain(&self) -> bool {
@@ -386,8 +405,11 @@ pub fn droid(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
 /// When `GEMINI_HOME` is isolated, only token files under it are read and
 /// the keyring is never touched.
 ///
-/// The macOS Keychain is the exception: agy keeps one item there whatever
-/// `GEMINI_HOME` says, so an isolated profile reads it too.
+/// The macOS Keychain is the exception twice. agy keeps one item there
+/// whatever `GEMINI_HOME` says, so an isolated profile reads it too. And
+/// over SSH it is locked with no way to prompt, where agy signs in from its
+/// token file, so there a token file counts and the lock is reported only
+/// when there is none.
 pub fn antigravity(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
     let bad = || Unavailable::Failed("Antigravity's stored sign-in couldn't be read.".to_owned());
     let mut logins = Vec::new();
@@ -406,6 +428,9 @@ pub fn antigravity(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailabl
             }
             Ok(None) => None,
             Err(Unavailable::KeyringMissing) => Some(Unavailable::KeyringMissing),
+            Err(Unavailable::KeyringLocked) if keyring.no_prompt() => {
+                Some(Unavailable::KeyringLocked)
+            }
             Err(other) => return Err(other),
         }
     };
@@ -428,6 +453,9 @@ pub fn antigravity(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailabl
         .max_by_key(|login| login.expires_at.unwrap_or(i64::MIN))
     {
         return Ok(login);
+    }
+    if matches!(missing, Some(Unavailable::KeyringLocked)) {
+        return Err(Unavailable::KeyringLocked);
     }
     if damaged {
         return Err(bad());
@@ -562,6 +590,7 @@ pub struct MemoryKeyring {
     pub items: Vec<Item>,
     pub locked: bool,
     pub keychain: bool,
+    pub no_prompt: bool,
 }
 
 #[cfg(test)]
@@ -593,6 +622,10 @@ impl Keyring for MemoryKeyring {
 
     fn keychain(&self) -> bool {
         self.keychain
+    }
+
+    fn no_prompt(&self) -> bool {
+        self.no_prompt
     }
 }
 
@@ -1040,6 +1073,7 @@ mod tests {
         Keychain {
             program: home.0.script("bin/security", body),
             timeout: Duration::from_secs(5),
+            no_prompt: AtomicBool::new(false),
         }
     }
 
@@ -1076,13 +1110,19 @@ mod tests {
         let find = |body: &str| keychain(&home, body).find(&GEMINI);
         assert_eq!(find("exit 44"), Ok(None));
         // Locked where no dialog can show, then locked in a desktop session.
-        assert_eq!(find("echo no; exit 36"), Err(Unavailable::KeyringLocked));
-        assert_eq!(find("exit 152"), Err(Unavailable::KeyringLocked));
+        let locked = |body: &str| {
+            let keychain = keychain(&home, body);
+            assert_eq!(keychain.find(&GEMINI), Err(Unavailable::KeyringLocked));
+            keychain.no_prompt()
+        };
+        assert!(locked("echo no; exit 36"));
+        assert!(!locked("exit 152"));
         let failed = find("echo secret-value; exit 1").unwrap_err();
         assert!(matches!(&failed, Unavailable::Failed(why) if !why.contains("secret-value")));
         let missing = Keychain {
             program: home.0.path().join("bin/no-such-program"),
             timeout: Duration::from_secs(5),
+            no_prompt: AtomicBool::new(false),
         };
         assert!(matches!(missing.find(&GEMINI), Err(Unavailable::Failed(_))));
     }
@@ -1317,6 +1357,34 @@ mod tests {
         .with(&GEMINI, b"{}");
         assert_eq!(
             antigravity(&env, &locked).unwrap_err(),
+            Unavailable::KeyringLocked
+        );
+    }
+
+    #[test]
+    fn where_a_mac_cant_prompt_a_token_file_stands_in_for_the_locked_keychain() {
+        let home = Home::new("agy-ssh-mac");
+        std::fs::create_dir_all(home.0.path().join(".gemini/antigravity-cli")).unwrap();
+        let locked = |no_prompt| {
+            MemoryKeyring {
+                locked: true,
+                no_prompt,
+                ..mac()
+            }
+            .with(&GEMINI, b"{}")
+        };
+        // Without a token file the lock is still what is wrong.
+        assert_eq!(
+            antigravity(&home.env(), &locked(true)).unwrap_err(),
+            Unavailable::KeyringLocked
+        );
+        home.write(AGY_TOKEN, &agy_token("ya29-file", "2026-11-23T16:00:00Z"));
+        let login = antigravity(&home.env(), &locked(true)).unwrap();
+        assert_eq!(login.token.expose(), "ya29-file");
+        assert_eq!(login.source, Source::File);
+        // In a desktop session agy could prompt, so the lock stands.
+        assert_eq!(
+            antigravity(&home.env(), &locked(false)).unwrap_err(),
             Unavailable::KeyringLocked
         );
     }
