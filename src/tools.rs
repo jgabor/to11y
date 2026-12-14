@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::cache::{Cache, Reading};
-use crate::creds::{self, Keyring, SecretService};
+use crate::creds::{self, KEYCHAIN_TIMEOUT, Keychain, Keyring, SecretService};
 use crate::env::Env;
 use crate::http;
 use crate::model::{Harness, Origin, Snapshot, Unavailable, Window};
@@ -234,12 +234,21 @@ impl Tools {
     }
 
     fn context(&self) -> &Context {
-        self.context.get_or_init(|| Context {
-            env: Arc::clone(&self.env),
-            keyring: Arc::new(SecretService {
-                address: self.env.dbus_address.clone(),
-            }),
-            client: http::Client::new(HTTP_TIMEOUT),
+        self.context.get_or_init(|| {
+            let keyring: Arc<dyn Keyring> = match &self.env.security {
+                Some(program) => Arc::new(Keychain {
+                    program: program.clone(),
+                    timeout: KEYCHAIN_TIMEOUT,
+                }),
+                None => Arc::new(SecretService {
+                    address: self.env.dbus_address.clone(),
+                }),
+            };
+            Context {
+                env: Arc::clone(&self.env),
+                keyring,
+                client: http::Client::new(HTTP_TIMEOUT),
+            }
         })
     }
 
@@ -417,7 +426,7 @@ impl Tools {
             harness,
             &key,
             now,
-            || providers::saved(harness, &profile.env, now),
+            || providers::saved(harness, &profile.env, &*cx.keyring, now),
             || {
                 providers::fetch_profile_within(
                     harness,

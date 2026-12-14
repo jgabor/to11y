@@ -32,6 +32,25 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
+  # The macOS Keychain code, and the tests with a stub in place of
+  # `security`. No test reads the runner's Keychain.
+  macos:
+    name: Check on macOS
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the version rust-toolchain.toml names.
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # The D-Bus test needs dbus-daemon, so it is ignored here.
+      - run: cargo test --locked
+
   msrv:
     name: Oldest supported Rust
     runs-on: ubuntu-latest

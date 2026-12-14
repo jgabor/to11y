@@ -3,12 +3,17 @@
 
 use std::fmt;
 use std::io::{self, Read};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::consts::U16;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::aes::Aes256;
 use aes_gcm::{AesGcm, Nonce};
+use graviola::hashing::{Hash, Sha256};
 use serde_json::Value;
 
 use crate::base64::{self, Alphabet};
@@ -71,10 +76,17 @@ impl Login {
     }
 }
 
-/// The parts of the Secret Service that to11y uses.
+/// The parts of the system keyring that to11y uses.
 pub trait Keyring: Send + Sync {
     /// The secret of the one item with these attributes, if there is one.
     fn find(&self, attributes: &[(&str, &str)]) -> Result<Option<Vec<u8>>, Unavailable>;
+
+    /// Whether this is the macOS Keychain. Only there do Claude Code and
+    /// Droid keep a sign-in in the keyring, and only there do all
+    /// Antigravity profiles share one item.
+    fn keychain(&self) -> bool {
+        false
+    }
 }
 
 /// The Secret Service on the session bus. It never unlocks anything, so it
@@ -98,25 +110,162 @@ impl Keyring for SecretService {
     }
 }
 
+/// How long `security` may take to answer.
+pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The macOS Keychain, read by running `security`. The harnesses store
+/// their items with that program, so the items trust it and it reads them
+/// without a dialog. Reading them in-process is refused.
+pub struct Keychain {
+    pub program: PathBuf,
+    pub timeout: Duration,
+}
+
+impl Keyring for Keychain {
+    /// `find-generic-password -s <service> -a <account> -w`, which prints
+    /// the secret. Only the names are on the command line. `service` is
+    /// required; `account`, which Go's keyring library calls `username`, is
+    /// left out when it isn't given.
+    ///
+    /// `security` exits 44 for no such item, and 36 or 152 when the
+    /// keychain is locked. One that doesn't answer is waiting on a dialog,
+    /// so it is stopped and counts as locked too.
+    fn find(&self, attributes: &[(&str, &str)]) -> Result<Option<Vec<u8>>, Unavailable> {
+        let value = |names: &[&str]| {
+            attributes
+                .iter()
+                .find(|(name, _)| names.contains(name))
+                .map(|(_, value)| *value)
+        };
+        let Some(service) = value(&["service"]) else {
+            return Ok(None);
+        };
+        let failed = |what: &str| {
+            Unavailable::Failed(format!("The keyring couldn't be read: security {what}."))
+        };
+        let mut command = Command::new(&self.program);
+        command.args(["find-generic-password", "-s", service]);
+        if let Some(account) = value(&["account", "username"]) {
+            command.args(["-a", account]);
+        }
+        let mut child = command
+            .arg("-w")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| failed("couldn't be started"))?;
+        let mut stdout = child.stdout.take().expect("stdout is piped");
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = (&mut stdout).take(MAX_FILE_BYTES).read_to_end(&mut out);
+            let _ = send.send(out);
+        });
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() < self.timeout => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Unavailable::KeyringLocked);
+                }
+            }
+        };
+        match status.code() {
+            Some(0) => {
+                let mut secret = receive
+                    .recv_timeout(Duration::from_secs(1))
+                    .map_err(|_| failed("didn't finish its answer"))?;
+                if secret.last() == Some(&b'\n') {
+                    secret.pop();
+                }
+                Ok(Some(secret))
+            }
+            Some(44) => Ok(None),
+            Some(36 | 152) => Err(Unavailable::KeyringLocked),
+            _ => Err(failed(&format!("failed with {status}"))),
+        }
+    }
+
+    fn keychain(&self) -> bool {
+        true
+    }
+}
+
 /// The stored sign-in for a harness, without checking whether it has
 /// expired.
 pub fn login(harness: Harness, env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
     match harness {
-        Harness::ClaudeCode => claude(env),
+        Harness::ClaudeCode => claude(env, keyring),
         Harness::Codex => codex(env),
         Harness::Droid => droid(env, keyring),
         Harness::Antigravity => antigravity(env, keyring),
     }
 }
 
-/// `.credentials.json` in Claude Code's config directory.
-pub fn claude(env: &Env) -> Result<Login, Unavailable> {
+/// Claude Code's sign-in: `.credentials.json` in its config directory, and
+/// on macOS its Keychain item, which holds the same JSON. When both can be
+/// read, the one that stays good longest counts, and a tie goes to the
+/// Keychain. A locked Keychain is never passed over for the file.
+pub fn claude(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
     let dir = env.claude_dir().ok_or(Unavailable::NotInstalled)?;
-    let json = read_json(
+    let file = read_json(
         &dir.join(".credentials.json"),
         &dir,
         "Claude Code's credentials",
-    )?;
+    )
+    .and_then(|json| claude_login(&json, Source::File));
+    if !keyring.keychain() {
+        return file;
+    }
+    let service = claude_service(env);
+    let mut attributes = vec![("service", service.as_str())];
+    if let Some(user) = &env.user {
+        attributes.push(("account", user));
+    }
+    let Some(raw) = keyring.find(&attributes)? else {
+        return file;
+    };
+    let item = serde_json::from_slice(&raw)
+        .map_err(|_| {
+            Unavailable::Failed("Claude Code's Keychain item isn't valid JSON.".to_owned())
+        })
+        .and_then(|json| claude_login(&json, Source::Keyring));
+    match (item, file) {
+        (Ok(item), Ok(file)) if file.expires_at > item.expires_at => Ok(file),
+        (Err(_), Ok(file)) => Ok(file),
+        (item, _) => item,
+    }
+}
+
+/// The service name of Claude Code's Keychain item. Each config directory
+/// named by `CLAUDE_CONFIG_DIR` has its own: the name ends in the first 8
+/// hex digits of the SHA-256 of the variable's value, as written. An
+/// unset variable has the plain name.
+///
+/// Claude Code first puts the value in Unicode NFC, which to11y doesn't,
+/// so a decomposed non-ASCII path isn't found.
+fn claude_service(env: &Env) -> String {
+    const SERVICE: &str = "Claude Code-credentials";
+    let Some(dir) = &env.claude_config_dir else {
+        return SERVICE.to_owned();
+    };
+    let hash = Sha256::hash(dir.as_os_str().as_bytes());
+    let digits: String = hash.as_ref()[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{SERVICE}-{digits}")
+}
+
+/// `{"claudeAiOauth": {"accessToken", "expiresAt", ...}}`, from the file or
+/// the Keychain.
+fn claude_login(json: &Value, source: Source) -> Result<Login, Unavailable> {
     let oauth = &json["claudeAiOauth"];
     let token = oauth["accessToken"]
         .as_str()
@@ -128,7 +277,7 @@ pub fn claude(env: &Env) -> Result<Login, Unavailable> {
         expires_at: oauth["expiresAt"].as_i64().map(|ms| ms.div_euclid(1000)),
         plan: text(&oauth["subscriptionType"]),
         tier: text(&oauth["rateLimitTier"]),
-        source: Source::File,
+        source,
     })
 }
 
@@ -161,11 +310,17 @@ pub fn codex(env: &Env) -> Result<Login, Unavailable> {
     })
 }
 
-/// Droid's sign-in, from whichever of its two stores it wrote last:
+/// Droid's sign-in, from whichever of its stores it wrote last:
 /// `~/.factory/auth.v2.keyring`, whose key is in the system keyring, or
 /// `auth.v2.file`, whose key is in `auth.v2.key` beside it. When both were
 /// written at once, the keyring store counts. A newer store that can't be
 /// read is a failure, never a reason to use the older one.
+///
+/// On macOS the keyring store is `auth.v2.loginkeychain`, whose key Droid
+/// files through `security` under another account name. Droid can also
+/// write `auth.v2.keyring` there, with a key it files itself. to11y reads
+/// only what was filed through `security`, so when that store is the
+/// newest, that is a failure.
 pub fn droid(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
     let dir = env.factory_dir().ok_or(Unavailable::NotInstalled)?;
     let modified = |name: &str| {
@@ -173,7 +328,18 @@ pub fn droid(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
             .and_then(|meta| meta.modified())
             .ok()
     };
-    let in_keyring = match (modified("auth.v2.keyring"), modified("auth.v2.file")) {
+    let (store, account) = if keyring.keychain() {
+        ("auth.v2.loginkeychain", "auth-encryption-key-security-cli")
+    } else {
+        ("auth.v2.keyring", "auth-encryption-key")
+    };
+    let written = (modified(store), modified("auth.v2.file"));
+    if keyring.keychain() && modified("auth.v2.keyring") > written.0.max(written.1) {
+        return Err(Unavailable::Failed(
+            "Droid's newest sign-in is in a Keychain item that to11y doesn't read.".to_owned(),
+        ));
+    }
+    let in_keyring = match written {
         (None, None) if !dir.is_dir() => return Err(Unavailable::NotInstalled),
         (None, None) => return Err(Unavailable::NotSignedIn),
         (Some(keyring), Some(file)) => keyring >= file,
@@ -181,12 +347,9 @@ pub fn droid(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
     };
     let unreadable = || Unavailable::Failed("Droid's stored sign-in couldn't be read.".to_owned());
     let (sealed, key, source) = if in_keyring {
-        let sealed = read_capped(&dir.join("auth.v2.keyring")).map_err(|_| unreadable())?;
+        let sealed = read_capped(&dir.join(store)).map_err(|_| unreadable())?;
         let key = keyring
-            .find(&[
-                ("service", "Factory CLI"),
-                ("account", "auth-encryption-key"),
-            ])?
+            .find(&[("service", "Factory CLI"), ("account", account)])?
             .ok_or(Unavailable::NotSignedIn)?;
         (sealed, key, Source::EncryptedFile)
     } else {
@@ -217,17 +380,20 @@ pub fn droid(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
 
 /// Antigravity's sign-in: the keyring item its Go keyring library writes,
 /// or `antigravity-oauth-token` in one of the CLI's folders, which agy uses
-/// when there is no keyring and T3 Code's agy always uses. Of those it can
-/// read, the one that stays good longest counts. A locked keyring is never
-/// passed over, since agy could unlock it with a prompt. When `GEMINI_HOME`
-/// is isolated, only token files under it are read and the keyring is never
-/// touched.
+/// when there is no keyring and T3 Code's agy always uses on Linux. Of
+/// those it can read, the one that stays good longest counts. A locked
+/// keyring is never passed over, since agy could unlock it with a prompt.
+/// When `GEMINI_HOME` is isolated, only token files under it are read and
+/// the keyring is never touched.
+///
+/// The macOS Keychain is the exception: agy keeps one item there whatever
+/// `GEMINI_HOME` says, so an isolated profile reads it too.
 pub fn antigravity(env: &Env, keyring: &dyn Keyring) -> Result<Login, Unavailable> {
     let bad = || Unavailable::Failed("Antigravity's stored sign-in couldn't be read.".to_owned());
     let mut logins = Vec::new();
     let mut damaged = false;
     let isolated = env.antigravity_isolated();
-    let missing = if isolated {
+    let missing = if isolated && !keyring.keychain() {
         None
     } else {
         match keyring.find(&[("service", "gemini"), ("username", "antigravity")]) {
@@ -388,12 +554,14 @@ pub fn strip_go_keyring(raw: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 type Item = (Vec<(String, String)>, Vec<u8>);
 
-/// A keyring in memory, for tests. It can act locked.
+/// A keyring in memory, for tests. It can act locked, and it can act as
+/// the macOS Keychain.
 #[cfg(test)]
 #[derive(Default)]
 pub struct MemoryKeyring {
     pub items: Vec<Item>,
     pub locked: bool,
+    pub keychain: bool,
 }
 
 #[cfg(test)]
@@ -421,6 +589,10 @@ impl Keyring for MemoryKeyring {
             Some((_, secret)) => Ok(Some(secret.clone())),
             None => Ok(None),
         }
+    }
+
+    fn keychain(&self) -> bool {
+        self.keychain
     }
 }
 
@@ -620,7 +792,7 @@ mod tests {
             ".claude/.credentials.json",
             r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1795447870123,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}"#,
         );
-        let login = claude(&home.env()).unwrap();
+        let login = claude(&home.env(), &MemoryKeyring::default()).unwrap();
         assert_eq!(login.token.expose(), "tok");
         assert_eq!(login.expires_at, Some(1_795_447_870));
         assert_eq!(login.plan.as_deref(), Some("max"));
@@ -632,11 +804,13 @@ mod tests {
     #[test]
     fn claude_without_a_credentials_file_is_not_signed_in() {
         let home = Home::new("claude-empty");
-        assert_eq!(claude(&home.env()).unwrap_err(), Unavailable::NotInstalled);
+        let none = MemoryKeyring::default();
+        let claude = |home: &Home| claude(&home.env(), &none);
+        assert_eq!(claude(&home).unwrap_err(), Unavailable::NotInstalled);
         home.write(".claude/settings.json", "{}");
-        assert_eq!(claude(&home.env()).unwrap_err(), Unavailable::NotSignedIn);
+        assert_eq!(claude(&home).unwrap_err(), Unavailable::NotSignedIn);
         home.write(".claude/.credentials.json", "{");
-        assert!(matches!(claude(&home.env()), Err(Unavailable::Failed(_))));
+        assert!(matches!(claude(&home), Err(Unavailable::Failed(_))));
     }
 
     #[test]
@@ -857,6 +1031,342 @@ mod tests {
         home.write(AGY_TOKEN, "{");
         assert!(matches!(
             antigravity(&home.env(), &none),
+            Err(Unavailable::Failed(_))
+        ));
+    }
+
+    /// A Keychain whose `security` is a shell script with this body.
+    fn keychain(home: &Home, body: &str) -> Keychain {
+        Keychain {
+            program: home.0.script("bin/security", body),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn the_keychain_asks_security_for_the_item_and_drops_its_newline() {
+        let home = Home::new("keychain-read");
+        let keychain = keychain(
+            &home,
+            r#"printf '%s\n' "$*" > "$0.args"; echo '{"a": "b c"}'"#,
+        );
+        let asked = || std::fs::read_to_string(home.0.path().join("bin/security.args")).unwrap();
+        let secret = keychain
+            .find(&[("service", "Some Service"), ("account", "someone")])
+            .unwrap();
+        assert_eq!(secret.as_deref(), Some(br#"{"a": "b c"}"#.as_slice()));
+        assert_eq!(
+            asked(),
+            "find-generic-password -s Some Service -a someone -w\n"
+        );
+        // Go's keyring library calls the account a username.
+        keychain.find(&GEMINI).unwrap();
+        assert_eq!(
+            asked(),
+            "find-generic-password -s gemini -a antigravity -w\n"
+        );
+        keychain.find(&[("service", "gemini")]).unwrap();
+        assert_eq!(asked(), "find-generic-password -s gemini -w\n");
+        assert!(keychain.keychain());
+    }
+
+    #[test]
+    fn security_exit_statuses_say_missing_locked_or_failed() {
+        let home = Home::new("keychain-status");
+        let find = |body: &str| keychain(&home, body).find(&GEMINI);
+        assert_eq!(find("exit 44"), Ok(None));
+        // Locked where no dialog can show, then locked in a desktop session.
+        assert_eq!(find("echo no; exit 36"), Err(Unavailable::KeyringLocked));
+        assert_eq!(find("exit 152"), Err(Unavailable::KeyringLocked));
+        let failed = find("echo secret-value; exit 1").unwrap_err();
+        assert!(matches!(&failed, Unavailable::Failed(why) if !why.contains("secret-value")));
+        let missing = Keychain {
+            program: home.0.path().join("bin/no-such-program"),
+            timeout: Duration::from_secs(5),
+        };
+        assert!(matches!(missing.find(&GEMINI), Err(Unavailable::Failed(_))));
+    }
+
+    #[test]
+    fn a_security_that_does_not_answer_is_stopped_and_counts_as_locked() {
+        let home = Home::new("keychain-slow");
+        let slow = Keychain {
+            timeout: Duration::from_millis(200),
+            ..keychain(&home, "exec sleep 30")
+        };
+        let started = Instant::now();
+        assert_eq!(slow.find(&GEMINI), Err(Unavailable::KeyringLocked));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A memory keyring that acts as the macOS Keychain.
+    fn mac() -> MemoryKeyring {
+        MemoryKeyring {
+            keychain: true,
+            ..MemoryKeyring::default()
+        }
+    }
+
+    fn claude_json(token: &str, expires_ms: i64) -> String {
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"{token}","expiresAt":{expires_ms},"subscriptionType":"max"}}}}"#
+        )
+    }
+
+    const CLAUDE_ITEM: [(&str, &str); 2] = [
+        ("service", "Claude Code-credentials"),
+        ("account", "someone"),
+    ];
+
+    fn mac_env(home: &Home) -> Env {
+        Env {
+            user: Some("someone".to_owned()),
+            ..home.env()
+        }
+    }
+
+    #[test]
+    fn on_macos_claude_code_signs_in_from_its_keychain_item() {
+        let home = Home::new("claude-keychain");
+        let item = claude_json("tok-keychain", 1_795_447_870_000);
+        let keychain = mac().with(&CLAUDE_ITEM, item.as_bytes());
+        // No `~/.claude` at all: the item alone is a sign-in.
+        let login = claude(&mac_env(&home), &keychain).unwrap();
+        assert_eq!(login.token.expose(), "tok-keychain");
+        assert_eq!(login.expires_at, Some(1_795_447_870));
+        assert_eq!(login.plan.as_deref(), Some("max"));
+        assert_eq!(login.source, Source::Keyring);
+        // Without a login name, the service alone finds it.
+        assert!(claude(&home.env(), &keychain).is_ok());
+        // Another user's item, or no item, is no sign-in.
+        let other = Env {
+            user: Some("other".to_owned()),
+            ..home.env()
+        };
+        assert_eq!(
+            claude(&other, &keychain).unwrap_err(),
+            Unavailable::NotInstalled
+        );
+        home.write(".claude/settings.json", "{}");
+        assert_eq!(
+            claude(&mac_env(&home), &mac()).unwrap_err(),
+            Unavailable::NotSignedIn
+        );
+    }
+
+    #[test]
+    fn the_claude_sign_in_that_stays_good_longest_counts() {
+        let home = Home::new("claude-both");
+        let item = claude_json("tok-keychain", 2_000_000);
+        let keychain = mac().with(&CLAUDE_ITEM, item.as_bytes());
+        let file = |token_expiry: i64| {
+            home.write(
+                ".claude/.credentials.json",
+                &claude_json("tok-file", token_expiry),
+            );
+            claude(&mac_env(&home), &keychain).unwrap()
+        };
+        assert_eq!(file(1_000_000).token.expose(), "tok-keychain");
+        assert_eq!(
+            file(2_000_000).source,
+            Source::Keyring,
+            "a tie goes to the Keychain"
+        );
+        assert_eq!(file(3_000_000).token.expose(), "tok-file");
+        // A damaged one is passed over for a good one, either way round.
+        home.write(".claude/.credentials.json", "{");
+        assert_eq!(
+            claude(&mac_env(&home), &keychain).unwrap().source,
+            Source::Keyring
+        );
+        home.write(
+            ".claude/.credentials.json",
+            &claude_json("tok-file", 1_000_000),
+        );
+        let damaged = mac().with(&CLAUDE_ITEM, b"{");
+        assert_eq!(
+            claude(&mac_env(&home), &damaged).unwrap().source,
+            Source::File
+        );
+        home.write(".claude/.credentials.json", "{}");
+        assert!(matches!(
+            claude(&mac_env(&home), &damaged),
+            Err(Unavailable::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_locked_keychain_is_never_passed_over_for_the_claude_file() {
+        let home = Home::new("claude-locked");
+        home.write(
+            ".claude/.credentials.json",
+            &claude_json("tok-file", 3_000_000),
+        );
+        let locked = MemoryKeyring {
+            locked: true,
+            ..mac()
+        }
+        .with(&CLAUDE_ITEM, b"{}");
+        assert_eq!(
+            claude(&mac_env(&home), &locked).unwrap_err(),
+            Unavailable::KeyringLocked
+        );
+    }
+
+    #[test]
+    fn off_macos_claude_code_never_asks_the_keyring() {
+        let home = Home::new("claude-linux");
+        let item = claude_json("tok-keyring", 2_000_000);
+        // A locked keyring with the item would be an error if it were asked.
+        let keyring = MemoryKeyring {
+            locked: true,
+            ..MemoryKeyring::default()
+        }
+        .with(&CLAUDE_ITEM, item.as_bytes());
+        home.write(".claude/settings.json", "{}");
+        assert_eq!(
+            claude(&mac_env(&home), &keyring).unwrap_err(),
+            Unavailable::NotSignedIn
+        );
+    }
+
+    // What Claude Code 2.1.346 asked `security` for with `CLAUDE_CONFIG_DIR`
+    // set to each of these, so the crate under test isn't its own oracle.
+    #[test]
+    fn each_claude_config_dir_has_its_own_keychain_item() {
+        let service = |dir: Option<&str>| {
+            claude_service(&Env {
+                claude_config_dir: dir.map(PathBuf::from),
+                ..Env::default()
+            })
+        };
+        assert_eq!(service(None), "Claude Code-credentials");
+        assert_eq!(
+            service(Some("/tmp/to11y-oracle/claude-work")),
+            "Claude Code-credentials-0ba477c4"
+        );
+        assert_eq!(
+            service(Some("/tmp/to11y-oracle/claude-work/")),
+            "Claude Code-credentials-4f7653da"
+        );
+        assert_eq!(
+            service(Some("/tmp/to11y-oracle/årsredovisning")),
+            "Claude Code-credentials-808d0ada"
+        );
+        // A profile never reads the plain item, or another profile's.
+        let home = Home::new("claude-config-dir");
+        let plain = claude_json("tok-plain", 2_000_000);
+        let work = claude_json("tok-work", 1_000_000);
+        let keychain = mac().with(&CLAUDE_ITEM, plain.as_bytes()).with(
+            &[
+                ("service", "Claude Code-credentials-0ba477c4"),
+                ("account", "someone"),
+            ],
+            work.as_bytes(),
+        );
+        let env = |dir: &str| Env {
+            claude_config_dir: Some(PathBuf::from(dir)),
+            ..mac_env(&home)
+        };
+        let login = claude(&env("/tmp/to11y-oracle/claude-work"), &keychain).unwrap();
+        assert_eq!(login.token.expose(), "tok-work");
+        assert_eq!(
+            claude(&env("/tmp/to11y-oracle/claude-other"), &keychain).unwrap_err(),
+            Unavailable::NotInstalled
+        );
+    }
+
+    #[test]
+    fn on_macos_an_isolated_gemini_home_reads_the_one_keychain_item() {
+        let home = Home::new("agy-t3-mac");
+        std::fs::create_dir_all(home.0.path().join("t3/profile/antigravity-acp")).unwrap();
+        let env = Env {
+            gemini_home: Some(home.0.path().join("t3/profile")),
+            ..home.env()
+        };
+        let item = agy_token("ya29-keychain", "2026-11-23T15:00:00Z");
+        let encoded = format!("go-keyring-base64:{}", encode(item.as_bytes()));
+        let keychain = mac().with(&GEMINI, encoded.as_bytes());
+        let login = antigravity(&env, &keychain).unwrap();
+        assert_eq!(login.token.expose(), "ya29-keychain");
+        assert_eq!(login.source, Source::Keyring);
+        // A token file under the profile still counts when it lasts longer.
+        home.write(
+            "t3/profile/antigravity-acp/antigravity-oauth-token",
+            &agy_token("ya29-t3", "2026-11-23T16:00:00Z"),
+        );
+        assert_eq!(
+            antigravity(&env, &keychain).unwrap().token.expose(),
+            "ya29-t3"
+        );
+        // An empty Keychain leaves the profile as it is elsewhere.
+        std::fs::remove_file(
+            home.0
+                .path()
+                .join("t3/profile/antigravity-acp/antigravity-oauth-token"),
+        )
+        .unwrap();
+        assert_eq!(
+            antigravity(&env, &mac()).unwrap_err(),
+            Unavailable::NotSignedIn
+        );
+        let locked = MemoryKeyring {
+            locked: true,
+            ..mac()
+        }
+        .with(&GEMINI, b"{}");
+        assert_eq!(
+            antigravity(&env, &locked).unwrap_err(),
+            Unavailable::KeyringLocked
+        );
+    }
+
+    const FACTORY_MAC: [(&str, &str); 2] = [
+        ("service", "Factory CLI"),
+        ("account", "auth-encryption-key-security-cli"),
+    ];
+
+    #[test]
+    fn on_macos_droid_signs_in_from_its_login_keychain_store() {
+        let home = Home::new("droid-mac");
+        home.write(".factory/auth.v2.loginkeychain", FACTORY_FILE);
+        let keychain = mac().with(&FACTORY_MAC, FACTORY_KEY.as_bytes());
+        let login = droid(&home.env(), &keychain).unwrap();
+        assert_eq!(login.token.expose(), JWT);
+        assert_eq!(login.source, Source::EncryptedFile);
+        // The key Droid files itself is never asked for.
+        let other_key = mac().with(&FACTORY, FACTORY_KEY.as_bytes());
+        assert_eq!(
+            droid(&home.env(), &other_key).unwrap_err(),
+            Unavailable::NotSignedIn
+        );
+        // Off macOS that store means nothing.
+        let linux = MemoryKeyring::default().with(&FACTORY_MAC, FACTORY_KEY.as_bytes());
+        assert_eq!(
+            droid(&home.env(), &linux).unwrap_err(),
+            Unavailable::NotSignedIn
+        );
+    }
+
+    #[test]
+    fn on_macos_a_newer_store_droid_filed_itself_is_a_failure() {
+        let home = Home::new("droid-mac-newer");
+        home.write(".factory/auth.v2.loginkeychain", FACTORY_FILE)
+            .write(".factory/auth.v2.keyring", FACTORY_FILE);
+        let keychain = mac()
+            .with(&FACTORY_MAC, FACTORY_KEY.as_bytes())
+            .with(&FACTORY, FACTORY_KEY.as_bytes());
+        touch(&home, ".factory/auth.v2.loginkeychain", 2_000);
+        touch(&home, ".factory/auth.v2.keyring", 1_000);
+        assert!(droid(&home.env(), &keychain).is_ok());
+        touch(&home, ".factory/auth.v2.keyring", 3_000);
+        assert!(matches!(
+            droid(&home.env(), &keychain),
+            Err(Unavailable::Failed(_))
+        ));
+        std::fs::remove_file(home.0.path().join(".factory/auth.v2.loginkeychain")).unwrap();
+        assert!(matches!(
+            droid(&home.env(), &keychain),
             Err(Unavailable::Failed(_))
         ));
     }

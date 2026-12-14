@@ -18,7 +18,7 @@ budgets.
 | `src/pace.rs` | Pacing and scope rollups, pure functions of a window and `now` |
 | `src/profiles.rs` | Multiple accounts per harness: `TO11Y_PROFILES`, T3 Code discovery, selection |
 | `src/cache.rs` | The per-profile file cache, single flight, last good reading |
-| `src/creds.rs` | Reading stored sign-ins, the `Keyring` trait, Droid's decrypt, JWT expiry |
+| `src/creds.rs` | Reading stored sign-ins, the `Keyring` trait, the macOS Keychain through `security`, Droid's decrypt, JWT expiry |
 | `src/providers/` | One module per harness: `fetch`, a pure `parse(json, now)`, and for Claude Code and Codex the harness's own `saved` reading |
 | `src/http.rs` | HTTPS over HTTP/1.1 with rustls |
 | `src/dbus.rs` | The Secret Service lookup over D-Bus |
@@ -41,7 +41,8 @@ budgets.
 - Oldest supported Rust: `just msrv`.
 - After changing a log parser: `just oracle-tokens <ccusage binary>` on real
   logs. It must pass for 7 and 30 days.
-- The tests need `dbus-daemon` on `PATH`.
+- On Linux the tests need `dbus-daemon` on `PATH`. On macOS the D-Bus test
+  is ignored.
 
 ## Hard rules
 
@@ -49,7 +50,8 @@ budgets.
   server, and stub programs.
 - Tests never touch the real keyring or the real home and XDG directories.
   Use `testing::TempDir`, `MemoryKeyring`, and the private bus in the D-Bus
-  test.
+  test. A test that runs the binary sets `TO11Y_SECURITY`, to a stub
+  program or to `none`, so macOS never reads the real Keychain.
 - to11y never refreshes or writes a sign-in. The only renewal is the one
   `agy -p /usage` does as a side effect, and the README says so.
 - No token or account identifier is ever printed, logged, cached, or put in a
@@ -59,10 +61,13 @@ budgets.
   ids never leave the process, and no tool result or log line names a file
   path or quotes message text.
 - Never trigger a keyring unlock prompt. A locked item is `KeyringLocked`.
+  On macOS, read the Keychain only by running `security`, and only items a
+  harness stored with it. Any other read raises a dialog.
 - Server mode: only MCP messages go to stdout, one per line. Command line:
   one JSON document on stdout. Logs and usage errors go to stderr.
-- `TO11Y_NOW` and `TO11Y_FIXTURES` are read only in debug builds. Release
-  builds must never serve fixture data.
+- `TO11Y_NOW`, `TO11Y_FIXTURES`, and `TO11Y_SECURITY` are read only in
+  debug builds. Release builds must never serve fixture data or run a
+  stand-in for `security`.
 - Write our own code when a crate would bring much more than the job needs,
   and check it against an oracle its author didn't write: httparse for HTTP,
   jiff for time, the base64 crate, zbus for D-Bus, and rmcp for MCP. TLS and

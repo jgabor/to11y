@@ -1,6 +1,6 @@
 //! Droid: Factory's billing limits endpoint, with the sign-in Droid keeps
-//! encrypted in `~/.factory/auth.v2.keyring` and the key to it in the
-//! system keyring.
+//! encrypted in `~/.factory/auth.v2.keyring`, or on macOS in
+//! `auth.v2.loginkeychain`, and the key to it in the system keyring.
 
 use serde_json::Value;
 

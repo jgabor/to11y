@@ -376,8 +376,10 @@ mod tests {
         let dir = TempDir::new("agy-fallback");
         // The stub answers only when to11y runs it the way it should: no
         // updates, and no browser either way agy might open one.
+        // agy sees the cache as to11y named it, but its working directory
+        // resolved. They differ where the temporary directory is a symlink.
         let cache = dir.path().canonicalize().unwrap().join("cache/to11y");
-        let stub = cache.join("no-browser/xdg-open");
+        let stub = dir.path().join("cache/to11y/no-browser/xdg-open");
         dir.script(
             "bin/agy",
             &format!(
