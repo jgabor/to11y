@@ -89,9 +89,8 @@ pub trait Keyring: Send + Sync {
         false
     }
 
-    /// Whether the keyring was locked in a session that can't show an
-    /// unlock prompt, as a Mac's Keychain is over SSH. Nothing run there
-    /// can raise one.
+    /// Whether this session can't show an unlock prompt, as a Mac's
+    /// can't over SSH. Nothing run there can raise one.
     fn no_prompt(&self) -> bool {
         false
     }
@@ -118,8 +117,127 @@ impl Keyring for SecretService {
     }
 }
 
-/// How long `security` may take to answer.
+/// How long `security` may take to answer. It is a backstop: `find` asks
+/// whether the keychain is unlocked first, so only the short race between
+/// that answer and the read, or some other wait, can reach it.
 pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What macOS says about the Keychain and the session before `security`
+/// runs. Neither question reads an item, so neither can raise a dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeychainState {
+    /// Whether the login keychain is unlocked. `None` when it can't be
+    /// told.
+    pub unlocked: Option<bool>,
+    /// Whether this process's security session can show a dialog, which an
+    /// SSH session can't. `None` when it can't be told.
+    pub graphic: Option<bool>,
+}
+
+impl KeychainState {
+    /// Asks the Security framework. Off macOS nothing can be told.
+    pub fn ask() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            KeychainState {
+                unlocked: macos::login_keychain_unlocked(),
+                graphic: macos::graphic_access(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            KeychainState::default()
+        }
+    }
+
+    /// `TO11Y_KEYCHAIN_STATE`: comma-separated words, `locked` or
+    /// `unlocked`, and `graphic` or `no-graphic`. A fact left out can't be
+    /// told. Any other word makes the whole value invalid.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut state = KeychainState::default();
+        for word in text.split(',').map(str::trim) {
+            match word {
+                "locked" => state.unlocked = Some(false),
+                "unlocked" => state.unlocked = Some(true),
+                "graphic" => state.graphic = Some(true),
+                "no-graphic" => state.graphic = Some(false),
+                _ => return None,
+            }
+        }
+        Some(state)
+    }
+
+    /// Whether running `security` can't raise a dialog: the keychain is
+    /// unlocked, or nothing can be told about it but the session has no
+    /// way to show one. A keychain whose lock can't be read counts as
+    /// locked wherever a dialog could show.
+    fn readable(self) -> bool {
+        match self.unlocked {
+            Some(unlocked) => unlocked,
+            None => self.graphic == Some(false),
+        }
+    }
+}
+
+/// The two questions to the Security framework. It is linked directly,
+/// with no crate in between.
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{c_char, c_void};
+
+    /// `kSecUnlockStateStatus` in a `SecKeychainStatus`.
+    const UNLOCKED: u32 = 1;
+    /// `callerSecuritySession`: the session of the calling process.
+    const CALLER_SESSION: u32 = u32::MAX;
+    /// `sessionHasGraphicAccess` in `SessionAttributeBits`.
+    const GRAPHIC_ACCESS: u32 = 0x0010;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainOpen(path: *const c_char, keychain: *mut *mut c_void) -> i32;
+        fn SecKeychainGetStatus(keychain: *mut c_void, status: *mut u32) -> i32;
+        fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: *const c_void);
+    }
+
+    /// Asks about the login keychain, opened by name, not the default
+    /// keychain. The harnesses' items live in the login keychain, and
+    /// `security` asks to unlock that one. The default keychain can be
+    /// set to another, which could be unlocked while the login keychain
+    /// is locked. The framework finds `login.keychain` under
+    /// `~/Library/Keychains`, the `-db` file included. Opening only makes
+    /// a reference, and the status reads no item.
+    pub fn login_keychain_unlocked() -> Option<bool> {
+        let mut keychain = std::ptr::null_mut();
+        let mut status = 0;
+        // SAFETY: the path is a NUL-terminated literal, both out pointers
+        // are valid for the call, and the reference that SecKeychainOpen
+        // makes is released once, after its last use.
+        let result = unsafe {
+            if SecKeychainOpen(c"login.keychain".as_ptr(), &mut keychain) != 0 || keychain.is_null()
+            {
+                return None;
+            }
+            let result = SecKeychainGetStatus(keychain, &mut status);
+            CFRelease(keychain);
+            result
+        };
+        (result == 0).then_some(status & UNLOCKED != 0)
+    }
+
+    /// Whether the caller's security session can show a dialog. A desktop
+    /// session can; one started over SSH can't.
+    pub fn graphic_access() -> Option<bool> {
+        let (mut id, mut attributes) = (0, 0);
+        // SAFETY: both out pointers are valid for the call.
+        let result = unsafe { SessionGetInfo(CALLER_SESSION, &mut id, &mut attributes) };
+        (result == 0).then_some(attributes & GRAPHIC_ACCESS != 0)
+    }
+}
 
 /// The macOS Keychain, read by running `security`. The harnesses store
 /// their items with that program, so the items trust it and it reads them
@@ -127,8 +245,19 @@ pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Keychain {
     pub program: PathBuf,
     pub timeout: Duration,
-    /// Set once `security` says the session allows no prompt.
+    /// Answers in place of the Security framework's: in tests, and in
+    /// debug builds from `TO11Y_KEYCHAIN_STATE`. `None` asks the framework,
+    /// which release builds always do.
+    pub state: Option<KeychainState>,
+    /// Set once `security` says the session allows no prompt. It counts
+    /// only when the framework can't tell.
     pub no_prompt: AtomicBool,
+}
+
+impl Keychain {
+    fn state(&self) -> KeychainState {
+        self.state.unwrap_or_else(KeychainState::ask)
+    }
 }
 
 impl Keyring for Keychain {
@@ -137,10 +266,13 @@ impl Keyring for Keychain {
     /// required; `account`, which Go's keyring library calls `username`, is
     /// left out when it isn't given.
     ///
-    /// `security` exits 44 for no such item, and 36 or 152 when the
-    /// keychain is locked: 36 in a session that can't show a prompt, such
-    /// as SSH, and 152 in a desktop session. One that doesn't answer is
-    /// waiting on a dialog, so it is stopped and counts as locked too.
+    /// On a locked keychain in a desktop session `security` doesn't exit:
+    /// it raises an unlock dialog, which stays on screen after `security`
+    /// is stopped. So the framework is asked first, and `security` isn't
+    /// started on a locked keychain. Over SSH, where no dialog can show,
+    /// `security` exits 36 on a locked keychain, and 44 anywhere for no
+    /// such item. One that doesn't answer in time is stopped and counts as
+    /// locked.
     fn find(&self, attributes: &[(&str, &str)]) -> Result<Option<Vec<u8>>, Unavailable> {
         let value = |names: &[&str]| {
             attributes
@@ -151,6 +283,9 @@ impl Keyring for Keychain {
         let Some(service) = value(&["service"]) else {
             return Ok(None);
         };
+        if !self.state().readable() {
+            return Err(Unavailable::KeyringLocked);
+        }
         let failed = |what: &str| {
             Unavailable::Failed(format!("The keyring couldn't be read: security {what}."))
         };
@@ -202,13 +337,15 @@ impl Keyring for Keychain {
                 self.no_prompt.store(true, Ordering::Relaxed);
                 Err(Unavailable::KeyringLocked)
             }
-            Some(152) => Err(Unavailable::KeyringLocked),
             _ => Err(failed(&format!("failed with {status}"))),
         }
     }
 
     fn no_prompt(&self) -> bool {
-        self.no_prompt.load(Ordering::Relaxed)
+        match self.state().graphic {
+            Some(graphic) => !graphic,
+            None => self.no_prompt.load(Ordering::Relaxed),
+        }
     }
 
     fn keychain(&self) -> bool {
@@ -1068,11 +1205,18 @@ mod tests {
         ));
     }
 
-    /// A Keychain whose `security` is a shell script with this body.
+    const UNLOCKED_DESKTOP: KeychainState = KeychainState {
+        unlocked: Some(true),
+        graphic: Some(true),
+    };
+
+    /// An unlocked Keychain in a desktop session, whose `security` is a
+    /// shell script with this body.
     fn keychain(home: &Home, body: &str) -> Keychain {
         Keychain {
             program: home.0.script("bin/security", body),
             timeout: Duration::from_secs(5),
+            state: Some(UNLOCKED_DESKTOP),
             no_prompt: AtomicBool::new(false),
         }
     }
@@ -1109,22 +1253,59 @@ mod tests {
         let home = Home::new("keychain-status");
         let find = |body: &str| keychain(&home, body).find(&GEMINI);
         assert_eq!(find("exit 44"), Ok(None));
-        // Locked where no dialog can show, then locked in a desktop session.
-        let locked = |body: &str| {
-            let keychain = keychain(&home, body);
+        // Exit 36 means no dialog can show, which counts only when the
+        // session itself can't be asked.
+        let locked = |graphic: Option<bool>| {
+            let keychain = Keychain {
+                state: Some(KeychainState {
+                    unlocked: Some(true),
+                    graphic,
+                }),
+                ..keychain(&home, "echo no; exit 36")
+            };
             assert_eq!(keychain.find(&GEMINI), Err(Unavailable::KeyringLocked));
             keychain.no_prompt()
         };
-        assert!(locked("echo no; exit 36"));
-        assert!(!locked("exit 152"));
+        assert!(locked(None));
+        assert!(!locked(Some(true)));
         let failed = find("echo secret-value; exit 1").unwrap_err();
         assert!(matches!(&failed, Unavailable::Failed(why) if !why.contains("secret-value")));
+        assert!(matches!(find("exit 152"), Err(Unavailable::Failed(_))));
         let missing = Keychain {
             program: home.0.path().join("bin/no-such-program"),
-            timeout: Duration::from_secs(5),
-            no_prompt: AtomicBool::new(false),
+            ..keychain(&home, "")
         };
         assert!(matches!(missing.find(&GEMINI), Err(Unavailable::Failed(_))));
+    }
+
+    #[test]
+    fn a_keychain_that_may_be_locked_where_a_dialog_can_show_never_starts_security() {
+        let home = Home::new("keychain-locked");
+        let calls = home.0.path().join("bin/security.calls");
+        let keychain = |unlocked, graphic| Keychain {
+            state: Some(KeychainState { unlocked, graphic }),
+            ..keychain(&home, r#"echo called >> "$0.calls"; exit 36"#)
+        };
+        for (unlocked, graphic) in [
+            (Some(false), Some(true)),
+            (Some(false), None),
+            (None, Some(true)),
+            (None, None),
+            // Over SSH the lock is known too, so `security` isn't needed.
+            (Some(false), Some(false)),
+        ] {
+            let keychain = keychain(unlocked, graphic);
+            let started = Instant::now();
+            assert_eq!(keychain.find(&GEMINI), Err(Unavailable::KeyringLocked));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(!calls.exists(), "{unlocked:?} {graphic:?}");
+            assert_eq!(keychain.no_prompt(), graphic == Some(false));
+        }
+        // With no dialog possible, an unknown lock is safe to ask about.
+        let ssh = keychain(None, Some(false));
+        assert_eq!(ssh.find(&GEMINI), Err(Unavailable::KeyringLocked));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "called\n");
+        assert!(ssh.no_prompt());
     }
 
     #[test]
@@ -1387,6 +1568,29 @@ mod tests {
             antigravity(&home.env(), &locked(false)).unwrap_err(),
             Unavailable::KeyringLocked
         );
+    }
+
+    #[test]
+    fn over_ssh_the_antigravity_token_file_is_read_without_starting_security() {
+        let home = Home::new("agy-ssh-security");
+        home.write(AGY_TOKEN, &agy_token("ya29-file", "2026-11-23T16:00:00Z"));
+        let calls = home.0.path().join("bin/security.calls");
+        let locked = |graphic| Keychain {
+            state: Some(KeychainState {
+                unlocked: Some(false),
+                graphic: Some(graphic),
+            }),
+            ..keychain(&home, r#"echo called >> "$0.calls"; exit 36"#)
+        };
+        let login = antigravity(&home.env(), &locked(false)).unwrap();
+        assert_eq!(login.token.expose(), "ya29-file");
+        assert_eq!(login.source, Source::File);
+        // In a desktop session the lock is reported instead.
+        assert_eq!(
+            antigravity(&home.env(), &locked(true)).unwrap_err(),
+            Unavailable::KeyringLocked
+        );
+        assert!(!calls.exists());
     }
 
     const FACTORY_MAC: [(&str, &str); 2] = [
