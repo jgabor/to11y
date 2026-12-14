@@ -176,8 +176,14 @@ async fn a_stale_reading_says_its_blocks_are_unknown_and_why() {
     assert_eq!(out["blocked"], "unknown");
     assert_eq!(out["scopes"][1], json!({"scope": "core", "blocked": null}));
     assert_eq!(out["stale"]["reason"], "sign_in_refused");
+    assert_eq!(out["stale"]["resets_passed"], "some");
     assert_eq!(out["last_known"]["age"], "20h");
+    assert_eq!(out["last_known"]["scopes"][0]["reset_passed"], true);
     assert_eq!(out["last_known"]["scopes"][1]["blocked"], true);
+    assert_eq!(
+        out["last_known"]["scopes"][1]["depleted_until"],
+        "2026-11-29T01:13:07Z"
+    );
 
     let result = client
         .call_tool(call("usage_limits", Value::Null))
@@ -185,10 +191,11 @@ async fn a_stale_reading_says_its_blocks_are_unknown_and_why() {
         .unwrap();
     let out = text(&result);
     assert!(out.get("windows").is_none(), "{out}");
-    assert!(
-        out["last_known"]["windows"]
-            .as_array()
-            .is_some_and(|w| !w.is_empty())
+    assert_eq!(out["stale"]["resets_passed"], "some");
+    assert_eq!(out["last_known"]["windows"][1]["reset_passed"], true);
+    assert_eq!(
+        out["last_known"]["windows"][4]["depleted_until"],
+        "2026-11-29T01:13:07Z"
     );
 
     let result = client
@@ -199,11 +206,17 @@ async fn a_stale_reading_says_its_blocks_are_unknown_and_why() {
     let droid = &out["harnesses"][2];
     assert_eq!(droid["harness"], "droid");
     assert_eq!(droid["stale"]["reason"], "sign_in_refused");
+    assert_eq!(droid["stale"]["resets_passed"], "some");
     assert_eq!(
         droid["scopes"][1],
         json!({"scope": "core", "blocked": null})
     );
+    assert_eq!(droid["last_known"]["scopes"][0]["reset_passed"], true);
     assert_eq!(droid["last_known"]["scopes"][1]["blocked"], true);
+    assert_eq!(
+        droid["last_known"]["scopes"][1]["depleted_until"],
+        "2026-11-29T01:13:07Z"
+    );
     client.cancel().await.unwrap();
 }
 
