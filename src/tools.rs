@@ -2,6 +2,7 @@
 //! tool finds the one that answers it. Results are compact JSON in a text
 //! block, with relative times so the agent does no date math.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -239,6 +240,7 @@ impl Tools {
                 Some(program) => Arc::new(Keychain {
                     program: program.clone(),
                     timeout: KEYCHAIN_TIMEOUT,
+                    no_prompt: AtomicBool::new(false),
                 }),
                 None => Arc::new(SecretService {
                     address: self.env.dbus_address.clone(),
