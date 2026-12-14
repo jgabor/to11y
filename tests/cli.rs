@@ -152,6 +152,8 @@ fn rate_limit_status_on_a_stale_reading_says_blocks_are_unknown() {
         ])
     );
     // The block on `core` lasts past `LATER`; `standard`'s windows reset.
+    assert_eq!(value["stale"]["resets_passed"], "some");
+    assert!(value["stale"].get("local_activity_since").is_none());
     assert_eq!(value["last_known"]["blocked"], "some");
     assert_eq!(value["last_known"]["scopes"][1]["scope"], "core");
     assert_eq!(value["last_known"]["scopes"][1]["blocked"], true);
@@ -159,7 +161,12 @@ fn rate_limit_status_on_a_stale_reading_says_blocks_are_unknown() {
         value["last_known"]["scopes"][1]["until"],
         "2026-11-29T01:13:07Z"
     );
+    assert_eq!(
+        value["last_known"]["scopes"][1]["depleted_until"],
+        "2026-11-29T01:13:07Z"
+    );
     assert_eq!(value["last_known"]["scopes"][0]["blocked"], false);
+    assert_eq!(value["last_known"]["scopes"][0]["reset_passed"], true);
 }
 
 #[test]
@@ -177,7 +184,10 @@ fn all_harnesses_says_a_stale_harness_has_unknown_blocks() {
         .iter()
         .find(|h| h["harness"] == "droid")
         .unwrap();
-    assert_eq!(droid["stale"], json!({"age": "20h", "reason": "failed"}));
+    assert_eq!(
+        droid["stale"],
+        json!({"age": "20h", "reason": "failed", "resets_passed": "some"})
+    );
     assert_eq!(
         droid["scopes"],
         json!([
@@ -185,7 +195,12 @@ fn all_harnesses_says_a_stale_harness_has_unknown_blocks() {
             {"scope": "core", "blocked": null},
         ])
     );
+    assert_eq!(droid["last_known"]["scopes"][0]["reset_passed"], true);
     assert_eq!(droid["last_known"]["scopes"][1]["blocked"], true);
+    assert_eq!(
+        droid["last_known"]["scopes"][1]["depleted_until"],
+        "2026-11-29T01:13:07Z"
+    );
     let codex = &value["harnesses"][1];
     assert_eq!(codex["harness"], "codex");
     assert!(codex.get("stale").is_none() && codex.get("last_known").is_none());
@@ -822,4 +837,90 @@ fn t3_code_antigravity_providers_are_discovered_and_isolated() {
             assert!(!text.contains(secret), "{secret} leaked in {text}");
         }
     }
+}
+
+#[test]
+fn an_expired_sign_in_reports_depletion_before_reset_and_reset_passed_after() {
+    let sandbox = Sandbox::new("cli-expired-lifecycle")
+        .own_fixtures()
+        .with_logs("planted-session-claude");
+
+    // Seed cache with Antigravity's fixture at NOW (gemini:weekly is 100%
+    // until 2026-11-28T15:34:08Z).
+    let fresh = run(&sandbox, &["usage_limits", "--harness", "antigravity"]);
+    assert_eq!(fresh.status.code(), Some(0));
+
+    sandbox.fixture(
+        "antigravity.json",
+        r#"{"to11y_unavailable": {"kind": "sign_in_expired"}}"#,
+    );
+
+    // Phase 1 (+2h): still before any reset, no local log activity after NOW.
+    let before_reset = sandbox.at("2026-11-23T16:31:10Z");
+    let out = run(&before_reset, &["usage_limits", "--harness", "antigravity"]);
+    assert_eq!(out.status.code(), Some(3));
+    let value = json_line(&out);
+    assert_eq!(value["stale"]["reason"], "sign_in_expired");
+    assert_eq!(value["stale"]["resets_passed"], "none");
+    assert_eq!(value["stale"]["local_activity_since"], false);
+    assert_eq!(
+        value["last_known"]["windows"][0]["depleted_until"],
+        "2026-11-28T15:34:08Z"
+    );
+    assert!(
+        value["last_known"]["windows"][0]
+            .get("reset_passed")
+            .is_none()
+    );
+
+    let all_before = run(&before_reset, &["usage_limits_all_harnesses"]);
+    assert_eq!(all_before.status.code(), Some(3));
+    let agy_before = json_line(&all_before)["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["harness"] == "antigravity")
+        .unwrap()
+        .clone();
+    assert_eq!(agy_before["stale"]["resets_passed"], "none");
+    assert_eq!(agy_before["stale"]["local_activity_since"], false);
+    assert_eq!(
+        agy_before["last_known"]["scopes"][0]["depleted_until"],
+        "2026-11-28T15:34:08Z"
+    );
+
+    // Phase 2 (+8d): all resets passed, still no local log activity.
+    let after_reset = before_reset.at("2026-12-01T14:31:10Z");
+    let out = run(&after_reset, &["usage_limits", "--harness", "antigravity"]);
+    assert_eq!(out.status.code(), Some(3));
+    let value = json_line(&out);
+    assert_eq!(value["stale"]["reason"], "sign_in_expired");
+    assert_eq!(value["stale"]["resets_passed"], "all");
+    assert_eq!(value["stale"]["local_activity_since"], false);
+    assert_eq!(value["last_known"]["windows"][0]["used_percent"], 0);
+    assert_eq!(value["last_known"]["windows"][0]["verdict"], "not_started");
+    assert_eq!(value["last_known"]["windows"][0]["reset_passed"], true);
+    assert!(
+        value["last_known"]["windows"][0]
+            .get("depleted_until")
+            .is_none()
+    );
+
+    let all_after = run(&after_reset, &["usage_limits_all_harnesses"]);
+    assert_eq!(all_after.status.code(), Some(3));
+    let agy_after = json_line(&all_after)["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["harness"] == "antigravity")
+        .unwrap()
+        .clone();
+    assert_eq!(agy_after["stale"]["resets_passed"], "all");
+    assert_eq!(agy_after["stale"]["local_activity_since"], false);
+    assert_eq!(agy_after["last_known"]["scopes"][0]["reset_passed"], true);
+    assert!(
+        agy_after["last_known"]["scopes"][0]
+            .get("depleted_until")
+            .is_none()
+    );
 }

@@ -143,6 +143,20 @@ impl Window {
             _ => self.clone(),
         }
     }
+
+    /// Whether the window had a reset time that has already passed at `now`.
+    pub fn reset_passed(&self, now: i64) -> bool {
+        self.resets_at.is_some_and(|reset| reset <= now)
+    }
+
+    /// When an exhausted window is still depleted until, if its reset is in
+    /// the future at `now`.
+    pub fn depleted_until(&self, now: i64) -> Option<i64> {
+        if self.state != WindowState::Running || self.used_percent < 100.0 {
+            return None;
+        }
+        self.resets_at.filter(|&reset| reset > now)
+    }
 }
 
 /// An amount in a currency's major unit, or in provider credits.
@@ -415,6 +429,31 @@ mod tests {
             window("weekly", 80.0, Some(1_001)).at(1_000).used_percent,
             80.0
         );
+    }
+
+    #[test]
+    fn a_window_reports_whether_its_reset_passed_or_it_is_still_depleted() {
+        let exhausted = window("weekly", 100.0, Some(1_000));
+        assert!(!exhausted.reset_passed(999));
+        assert_eq!(exhausted.depleted_until(999), Some(1_000));
+        assert!(exhausted.reset_passed(1_000));
+        assert_eq!(exhausted.depleted_until(1_000), None);
+        assert!(exhausted.reset_passed(1_500));
+        assert_eq!(exhausted.depleted_until(1_500), None);
+
+        let partial = window("weekly", 80.0, Some(1_000));
+        assert!(!partial.reset_passed(999));
+        assert_eq!(partial.depleted_until(999), None);
+
+        let no_reset = window("weekly", 100.0, None);
+        assert!(!no_reset.reset_passed(999));
+        assert_eq!(no_reset.depleted_until(999), None);
+
+        let disabled = Window {
+            state: WindowState::Disabled,
+            ..exhausted
+        };
+        assert_eq!(disabled.depleted_until(999), None);
     }
 
     #[test]

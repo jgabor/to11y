@@ -11,12 +11,12 @@ use crate::cache::{Cache, Reading};
 use crate::creds::{self, Keyring, SecretService};
 use crate::env::Env;
 use crate::http;
-use crate::model::{Harness, Origin, Snapshot, Unavailable};
+use crate::model::{Harness, Origin, Snapshot, Unavailable, Window};
 use crate::pace::{self, Assessed, Scope, Verdict};
 use crate::profiles::{self, Profile};
 use crate::providers::{self, Context};
 use crate::time;
-use crate::tokens::{Period, report};
+use crate::tokens::{self, Period, report};
 
 /// What a tool takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,13 +372,19 @@ impl Tools {
         match &reading.failure {
             None => out.extend(body),
             Some(why) => {
+                annotate_stale_body(&mut body, &snapshot.windows, &scopes, now);
+                let activity =
+                    tokens::local_activity_since(harness, &profile.env, snapshot.fetched_at, now);
                 out.insert(
                     "stale".to_owned(),
-                    json!({
-                        "age": age,
-                        "reason": why.kind(),
-                        "message": why.message(harness),
-                    }),
+                    stale_info(
+                        age.clone(),
+                        why,
+                        Some(harness),
+                        &snapshot.windows,
+                        now,
+                        activity,
+                    ),
                 );
                 if name == "rate_limit_status" {
                     out.insert("blocked".to_owned(), json!("unknown"));
@@ -477,9 +483,23 @@ impl Tools {
                         match why {
                             None => out.extend(body),
                             Some(why) => {
+                                annotate_stale_body(&mut body, &snapshot.windows, &scopes, now);
+                                let activity = tokens::local_activity_since(
+                                    *harness,
+                                    &profile.env,
+                                    snapshot.fetched_at,
+                                    now,
+                                );
                                 out.insert(
                                     "stale".to_owned(),
-                                    json!({ "age": age, "reason": why.kind() }),
+                                    stale_info(
+                                        age.clone(),
+                                        why,
+                                        None,
+                                        &snapshot.windows,
+                                        now,
+                                        activity,
+                                    ),
                                 );
                                 out.insert("scopes".to_owned(), unknown(&scopes));
                                 out.insert("last_known".to_owned(), last_known(age, body));
@@ -886,6 +906,95 @@ fn last_known(age: String, body: Map<String, Value>) -> Value {
     last.insert("age".to_owned(), json!(age));
     last.extend(body);
     Value::Object(last)
+}
+
+/// The `stale` object for a reading that couldn't be refreshed. `harness` is
+/// present for single-harness tools, which include `message`, and `None` for
+/// the all-harnesses summary.
+fn stale_info(
+    age: String,
+    why: &Unavailable,
+    harness: Option<Harness>,
+    windows: &[Window],
+    now: i64,
+    local_activity_since: Option<bool>,
+) -> Value {
+    let mut map = Map::new();
+    map.insert("age".to_owned(), json!(age));
+    map.insert("reason".to_owned(), json!(why.kind()));
+    if let Some(harness) = harness {
+        map.insert("message".to_owned(), json!(why.message(harness)));
+    }
+    if let Some(resets) = resets_passed_summary(windows, now) {
+        map.insert("resets_passed".to_owned(), json!(resets));
+    }
+    if let Some(active) = local_activity_since {
+        map.insert("local_activity_since".to_owned(), json!(active));
+    }
+    Value::Object(map)
+}
+
+/// Whether the cached snapshot's windows with reset times have passed them:
+/// `"none"`, `"some"`, or `"all"`. `None` when none had a reset time.
+fn resets_passed_summary(windows: &[Window], now: i64) -> Option<&'static str> {
+    let mut with_reset = 0usize;
+    let mut passed = 0usize;
+    for w in windows {
+        if w.resets_at.is_some() {
+            with_reset += 1;
+            if w.reset_passed(now) {
+                passed += 1;
+            }
+        }
+    }
+    if with_reset == 0 {
+        None
+    } else if passed == 0 {
+        Some("none")
+    } else if passed == with_reset {
+        Some("all")
+    } else {
+        Some("some")
+    }
+}
+
+/// Adds stale-only `reset_passed` and `depleted_until` facts to the window and
+/// scope rows inside `last_known`.
+fn annotate_stale_body(
+    body: &mut Map<String, Value>,
+    windows: &[Window],
+    scopes: &[Scope],
+    now: i64,
+) {
+    if let Some(Value::Array(rows)) = body.get_mut("windows") {
+        for (row, window) in rows.iter_mut().zip(windows) {
+            let Some(map) = row.as_object_mut() else {
+                continue;
+            };
+            if window.reset_passed(now) {
+                map.insert("reset_passed".to_owned(), json!(true));
+            } else if let Some(until) = window.depleted_until(now) {
+                map.insert("depleted_until".to_owned(), json!(time::format(until)));
+            }
+        }
+    }
+    if let Some(Value::Array(rows)) = body.get_mut("scopes") {
+        for (row, scope) in rows.iter_mut().zip(scopes) {
+            let Some(map) = row.as_object_mut() else {
+                continue;
+            };
+            if scope.blocked
+                && let Some(until) = scope.blocked_until
+            {
+                map.insert("depleted_until".to_owned(), json!(time::format(until)));
+            } else if windows
+                .iter()
+                .any(|w| (w.scope == scope.name || w.scope == pace::ALL) && w.reset_passed(now))
+            {
+                map.insert("reset_passed".to_owned(), json!(true));
+            }
+        }
+    }
 }
 
 /// One scope in the all-harnesses comparison: blocked until when, or its
@@ -1586,5 +1695,151 @@ mod tests {
         assert!(!error, "{out}");
         assert_eq!(out["profile"], "personal");
         assert_eq!(out["saved_copy"]["age"], "3m");
+    }
+
+    #[test]
+    fn stale_readings_report_depletion_resets_and_local_activity() {
+        let dir = crate::testing::TempDir::new("tools-stale-facts");
+        let fixtures = dir.path().join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let agy_fixture = include_str!("../tests/fixtures/antigravity.json");
+        dir.write("fixtures/antigravity.json", agy_fixture);
+        // Existing profile log folder with an older conversation at NOW - 60.
+        let t3_dir = dir.path().join("t3/4ffd129e29358337");
+        let old_log = dir.write(
+            "t3/4ffd129e29358337/antigravity-acp/brain/c1/.system_generated/logs/transcript_full.jsonl",
+            r#"{"step_index":1,"source":"MODEL","created_at":"2026-11-23T14:30:10Z","model":"gemini-4-neon","input_tokens":100,"output_tokens":50}"#,
+        );
+        crate::tokens::tests::touch(&old_log, NOW - 60);
+
+        let tools_at = |at: i64| {
+            Tools::new(Env {
+                home: Some(dir.path().join("home")),
+                xdg_cache_home: Some(dir.path().join("cache")),
+                gemini_home: Some(t3_dir.clone()),
+                fixtures: Some(fixtures.clone()),
+                now: Some(at),
+                ..Env::default()
+            })
+        };
+
+        // Step 1: Fresh reading at NOW. No stale-only fields appear.
+        let (fresh, error) = call(
+            &tools_at(NOW),
+            "usage_limits",
+            json!({"harness": "antigravity"}),
+        );
+        assert!(!error, "{fresh}");
+        assert!(fresh.get("stale").is_none());
+        assert!(fresh["windows"][0].get("depleted_until").is_none());
+        assert!(fresh["windows"][0].get("reset_passed").is_none());
+
+        // Sign-in expires after NOW.
+        dir.write(
+            "fixtures/antigravity.json",
+            r#"{"to11y_unavailable": {"kind": "sign_in_expired"}}"#,
+        );
+
+        // Step 2: +2h (before any reset; claude-and-gpt:5h resets at +2h31m).
+        // gemini:weekly is still depleted; no local log activity since NOW.
+        let plus_2h = NOW + 2 * 3600;
+        let (limits, error) = call(
+            &tools_at(plus_2h),
+            "usage_limits",
+            json!({"harness": "antigravity"}),
+        );
+        assert!(!error, "{limits}");
+        assert_eq!(limits["stale"]["reason"], "sign_in_expired");
+        assert_eq!(limits["stale"]["resets_passed"], "none");
+        assert_eq!(limits["stale"]["local_activity_since"], false);
+        let gemini_w = &limits["last_known"]["windows"][0];
+        assert_eq!(gemini_w["window"], "gemini:weekly");
+        assert_eq!(gemini_w["used_percent"], 100);
+        assert_eq!(gemini_w["depleted_until"], "2026-11-28T15:34:08Z");
+        assert!(gemini_w.get("reset_passed").is_none());
+
+        let (status, _) = call(
+            &tools_at(plus_2h),
+            "rate_limit_status",
+            json!({"harness": "antigravity"}),
+        );
+        assert_eq!(status["blocked"], "unknown");
+        assert_eq!(status["scopes"][0]["blocked"], Value::Null);
+        assert_eq!(
+            status["last_known"]["scopes"][0]["depleted_until"],
+            "2026-11-28T15:34:08Z"
+        );
+        assert!(
+            status["last_known"]["scopes"][0]
+                .get("reset_passed")
+                .is_none()
+        );
+
+        let (tok_win, _) = call(
+            &tools_at(plus_2h),
+            "token_usage_limit_windows",
+            json!({"harness": "antigravity"}),
+        );
+        assert_eq!(
+            tok_win["last_known"]["windows"][0]["depleted_until"],
+            "2026-11-28T15:34:08Z"
+        );
+
+        // Step 3: +3h (claude-and-gpt:5h has reset; gemini:weekly hasn't).
+        let plus_3h = NOW + 3 * 3600;
+        let (limits_3h, _) = call(
+            &tools_at(plus_3h),
+            "usage_limits",
+            json!({"harness": "antigravity"}),
+        );
+        assert_eq!(limits_3h["stale"]["resets_passed"], "some");
+        assert_eq!(
+            limits_3h["last_known"]["windows"][0]["depleted_until"],
+            "2026-11-28T15:34:08Z"
+        );
+        assert_eq!(
+            limits_3h["last_known"]["windows"][3]["window"],
+            "claude-and-gpt:5h"
+        );
+        assert_eq!(limits_3h["last_known"]["windows"][3]["reset_passed"], true);
+        let (status_3h, _) = call(
+            &tools_at(plus_3h),
+            "rate_limit_status",
+            json!({"harness": "antigravity"}),
+        );
+        assert_eq!(
+            status_3h["last_known"]["scopes"][0]["depleted_until"],
+            "2026-11-28T15:34:08Z"
+        );
+        assert_eq!(status_3h["last_known"]["scopes"][1]["reset_passed"], true);
+
+        // Step 4: +8d (all resets have passed, still idle locally).
+        let plus_8d = NOW + 8 * 86_400;
+        let (limits_8d, _) = call(
+            &tools_at(plus_8d),
+            "usage_limits",
+            json!({"harness": "antigravity"}),
+        );
+        assert_eq!(limits_8d["stale"]["resets_passed"], "all");
+        assert_eq!(limits_8d["stale"]["local_activity_since"], false);
+        let gemini_after = &limits_8d["last_known"]["windows"][0];
+        assert_eq!(gemini_after["used_percent"], 0);
+        assert_eq!(gemini_after["verdict"], "not_started");
+        assert_eq!(gemini_after["reset_passed"], true);
+        assert!(gemini_after.get("depleted_until").is_none());
+
+        // Step 5: A new local usage event after NOW flips local_activity_since.
+        let new_log = dir.write(
+            "t3/4ffd129e29358337/antigravity-acp/brain/c2/.system_generated/logs/transcript_full.jsonl",
+            r#"{"step_index":1,"source":"MODEL","created_at":"2026-11-23T14:35:00Z","model":"gemini-4-neon","input_tokens":50,"output_tokens":20}"#,
+        );
+        crate::tokens::tests::touch(&new_log, NOW + 230);
+        let (active, _) = call(
+            &tools_at(plus_8d),
+            "usage_limits",
+            json!({"harness": "antigravity"}),
+        );
+        assert_eq!(active["stale"]["local_activity_since"], true);
+        assert!(!active.to_string().contains("4ffd129e29358337"));
     }
 }
