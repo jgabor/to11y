@@ -227,38 +227,61 @@ fn on_macos_sign_ins_are_read_through_security() {
     let sandbox = Sandbox::new("cli-keychain");
     let security = sandbox.script(
         "bin/security",
-        r#"case "$*" in
+        r#"echo called >> "$0.calls"
+case "$*" in
 "find-generic-password -s Claude Code-credentials -a someone -w")
     echo '{"claudeAiOauth":{"accessToken":"tok","expiresAt":1795447870000}}' ;;
 "find-generic-password -s gemini -a antigravity -w") exit 36 ;;
 *) exit 44 ;;
 esac"#,
     );
+    let calls = security.with_extension("calls");
     let sandbox = sandbox
-        .env("TO11Y_SECURITY", security)
+        .env("TO11Y_SECURITY", &security)
         .env("USER", "someone");
-    let status = |harness: &str| {
-        let out = run(&sandbox, &["usage_login_status", "--harness", harness]);
+    // `TO11Y_KEYCHAIN_STATE` answers for the Security framework.
+    let status = |state: &str, harness: &str| {
+        let out = sandbox
+            .std_command()
+            .env("TO11Y_KEYCHAIN_STATE", state)
+            .args(["usage_login_status", "--harness", harness])
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(0));
         json_line(&out)
     };
-    let claude = status("claude-code");
+    let claude = status("unlocked,graphic", "claude-code");
     assert_eq!(claude["signed_in"], true, "{claude}");
     assert_eq!(claude["source"], "keyring");
     assert_eq!(claude["expires_in"], "1h");
     assert!(!claude.to_string().contains("tok"), "{claude}");
-    let antigravity = status("antigravity");
+    let antigravity = status("unlocked,graphic", "antigravity");
     assert_eq!(antigravity["signed_in"], false, "{antigravity}");
     assert_eq!(antigravity["reason"], "keyring_locked");
-    assert_eq!(status("droid")["reason"], "not_installed");
-    // `security` exits 36 over SSH, where agy signs in from its token file.
+    assert_eq!(
+        status("unlocked,graphic", "droid")["reason"],
+        "not_installed"
+    );
+    assert!(calls.exists());
+
+    // A locked keychain never starts `security`. Over SSH no dialog can
+    // show, and agy signs in from its token file, so that file counts.
+    std::fs::remove_file(&calls).unwrap();
     sandbox.write(
         "home/.gemini/antigravity-cli/antigravity-oauth-token",
         r#"{"token":{"access_token":"ya29-file","expiry":"2026-11-23T15:31:10Z"}}"#,
     );
-    let antigravity = status("antigravity");
+    let antigravity = status("locked,no-graphic", "antigravity");
     assert_eq!(antigravity["signed_in"], true, "{antigravity}");
     assert_eq!(antigravity["source"], "file");
+    let claude = status("locked,no-graphic", "claude-code");
+    assert_eq!(claude["reason"], "keyring_locked", "{claude}");
+    // In a desktop session agy could prompt, so the lock stands.
+    for harness in ["antigravity", "claude-code"] {
+        let locked = status("locked,graphic", harness);
+        assert_eq!(locked["reason"], "keyring_locked", "{locked}");
+    }
+    assert!(!calls.exists());
 }
 
 #[test]

@@ -240,6 +240,7 @@ impl Tools {
                 Some(program) => Arc::new(Keychain {
                     program: program.clone(),
                     timeout: KEYCHAIN_TIMEOUT,
+                    state: self.env.keychain_state,
                     no_prompt: AtomicBool::new(false),
                 }),
                 None => Arc::new(SecretService {
