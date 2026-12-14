@@ -199,6 +199,36 @@ pub fn scan(harness: Harness, env: &Env, since: i64, until: i64) -> Scan {
     scan
 }
 
+/// Whether this machine's logs for `harness` record any usage strictly after
+/// `since` and up to `until`, in Unix seconds. Returns `None` when no log
+/// folder exists or when a modified log file couldn't be read.
+pub fn local_activity_since(harness: Harness, env: &Env, since: i64, until: i64) -> Option<bool> {
+    let listing = list(harness, env);
+    if listing.roots.is_empty() {
+        return None;
+    }
+    let files: Vec<FileInfo> = listing
+        .files
+        .into_iter()
+        .filter(|file| file.mtime >= since)
+        .collect();
+    if files.is_empty() {
+        return Some(false);
+    }
+    let found = scan_files(harness, &files);
+    if found
+        .events
+        .iter()
+        .any(|event| event.at > since && event.at <= until)
+    {
+        return Some(true);
+    }
+    if found.unreadable > 0 {
+        return None;
+    }
+    Some(false)
+}
+
 /// Every event in `files`, deduplicated across them.
 pub fn scan_files(harness: Harness, files: &[FileInfo]) -> Scan {
     let parse = parser(harness);
@@ -500,5 +530,79 @@ pub mod tests {
         // The new file's older event is outside the range.
         assert_eq!(scan.events.len(), 1);
         assert_eq!(scan.events[0].at, NOW - 5470);
+    }
+
+    #[test]
+    fn local_activity_since_checks_events_strictly_after_since() {
+        let dir = TempDir::new("tokens-activity");
+        let env = Env {
+            home: Some(dir.path().join("home")),
+            ..Env::default()
+        };
+        // No log folder exists yet.
+        assert_eq!(
+            local_activity_since(Harness::Antigravity, &env, NOW, NOW + 600),
+            None
+        );
+
+        // An existing empty brain folder has no activity.
+        let brain = dir.path().join("home/.gemini/antigravity-cli/brain");
+        fs::create_dir_all(&brain).unwrap();
+        assert_eq!(
+            local_activity_since(Harness::Antigravity, &env, NOW, NOW + 600),
+            Some(false)
+        );
+
+        // An event at the exact `since` second (2026-11-23T14:31:10Z) doesn't
+        // count as activity after `since`.
+        let step = |at: &str, idx: u64| {
+            format!(
+                r#"{{"step_index":{idx},"source":"MODEL","created_at":"{at}","model":"gemini-4-neon","input_tokens":10,"output_tokens":5}}"#
+            )
+        };
+        let log = dir.write(
+            "home/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript_full.jsonl",
+            &format!("{}\n", step("2026-11-23T14:31:10Z", 1)),
+        );
+        touch(&log, NOW);
+        assert_eq!(
+            local_activity_since(Harness::Antigravity, &env, NOW, NOW + 600),
+            Some(false)
+        );
+
+        // Touching the file with a non-usage line still reports no activity.
+        let non_usage = dir.write(
+            "home/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript_full.jsonl",
+            &format!(
+                "{}\n{}\n",
+                step("2026-11-23T14:31:10Z", 1),
+                r#"{"step_index":2,"source":"USER","created_at":"2026-11-23T14:32:00Z"}"#
+            ),
+        );
+        touch(&non_usage, NOW + 50);
+        assert_eq!(
+            local_activity_since(Harness::Antigravity, &env, NOW, NOW + 600),
+            Some(false)
+        );
+
+        // A model step strictly after `since` (NOW + 60 = 14:32:10Z) counts.
+        let active = dir.write(
+            "home/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript_full.jsonl",
+            &format!(
+                "{}\n{}\n",
+                step("2026-11-23T14:31:10Z", 1),
+                step("2026-11-23T14:32:10Z", 2)
+            ),
+        );
+        touch(&active, NOW + 60);
+        assert_eq!(
+            local_activity_since(Harness::Antigravity, &env, NOW, NOW + 600),
+            Some(true)
+        );
+        // Before that event's timestamp, `until` excludes it.
+        assert_eq!(
+            local_activity_since(Harness::Antigravity, &env, NOW, NOW + 30),
+            Some(false)
+        );
     }
 }

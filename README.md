@@ -86,6 +86,13 @@ still answers, and its result says so. Read `stale` first:
 - `rate_limit_status` also gives `"blocked": "unknown"`, and each scope
   `"blocked": null`. `usage_limits_all_harnesses` does the same for each
   stale harness.
+- `stale` adds `resets_passed` (`"none"`, `"some"`, or `"all"`) when the
+  older reading had windows with reset times, and `local_activity_since`
+  (`true` or `false`) when the profile has readable local logs. Local logs
+  cover only this machine's profile, not other devices or web usage.
+- Inside `last_known`, windows and scopes whose reset has passed carry
+  `"reset_passed": true`, and exhausted ones whose reset is still ahead
+  carry `depleted_until` as an RFC 3339 timestamp.
 - The command line exits 3.
 
 `stale.reason` says why the check failed:
