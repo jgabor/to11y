@@ -80,6 +80,14 @@ impl Sandbox {
         path
     }
 
+    /// Writes an executable shell script at `relative` under `self.root`.
+    pub fn script(&self, relative: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.write(relative, &format!("#!/bin/sh\n{body}\n"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
     pub fn fixture(&self, name: &str, text: &str) {
         std::fs::write(self.fixtures.join(name), text).unwrap();
     }
@@ -95,6 +103,8 @@ impl Sandbox {
             ("XDG_CACHE_HOME".to_owned(), self.root.join("cache")),
             ("TO11Y_FIXTURES".to_owned(), self.fixtures.clone()),
             ("TO11Y_NOW".to_owned(), PathBuf::from(&self.now)),
+            // No Keychain: on macOS the binary would read the real one.
+            ("TO11Y_SECURITY".to_owned(), PathBuf::from("none")),
         ];
         if let Some(session) = &self.claude_session {
             vars.push(("CLAUDE_CODE_SESSION_ID".to_owned(), PathBuf::from(session)));

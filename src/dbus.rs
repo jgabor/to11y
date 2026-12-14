@@ -948,6 +948,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(not(target_os = "linux"), ignore = "needs dbus-daemon")]
         fn lookups_agree_with_a_zbus_secret_service() {
             let daemon = Daemon::start();
             let address = daemon.address.clone();

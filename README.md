@@ -1,8 +1,8 @@
 # to11y
 
 to11y reports subscription limits, pace, reset times, and token usage for
-Claude Code, Codex, Droid, and Antigravity on Linux. It runs as an MCP server
-over stdio or as a command that prints JSON.
+Claude Code, Codex, Droid, and Antigravity on Linux and macOS. It runs as an
+MCP server over stdio or as a command that prints JSON.
 
 ## Setup
 
@@ -120,6 +120,14 @@ default Antigravity token has expired, it runs `agy -p /usage`, which renews
 it. For an isolated `GEMINI_HOME` profile, plain `agy` ignores `GEMINI_HOME`,
 so to11y skips renewal and reports `sign_in_expired` or `sign_in_refused`. It
 never unlocks the keyring, so it never shows a prompt.
+
+On macOS, Claude Code, Antigravity, and Droid keep their sign-ins in the
+Keychain. to11y reads them by running `/usr/bin/security`, the program those
+agents store them with, so the read needs no approval. On a locked keychain
+`security` gives up and to11y reports `keyring_locked`. Antigravity keeps
+one Keychain item for the whole Mac, so every Antigravity profile there is
+the same account. A Claude Code profile with its own `CLAUDE_CONFIG_DIR` has
+its own item, and to11y reads only that one.
 
 No token, email, account id, session id, file path, or message text appears
 in results, logs, or the cache. The last reading of each account is cached in
