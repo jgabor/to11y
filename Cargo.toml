@@ -15,6 +15,9 @@ include = ["/src", "/README.md", "/LICENSE"]
 # Decrypts Droid's stored login. Factory uses a 16-byte nonce, which
 # graviola's AES-GCM doesn't take.
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+# SHA-256, to name Claude Code's Keychain item. rustls-graviola already
+# brings it.
+graviola = "0.4"
 # Finds the lines worth parsing in large logs. serde_json already brings it.
 memchr = "2"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }

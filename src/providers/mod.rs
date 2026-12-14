@@ -73,9 +73,9 @@ fn fetch(
 /// The reading the harness saved on disk the last time it asked its
 /// provider, for when to11y's own call fails or isn't needed. Only Claude
 /// Code and Codex save one.
-pub fn saved(harness: Harness, env: &Env, now: i64) -> Option<Snapshot> {
+pub fn saved(harness: Harness, env: &Env, keyring: &dyn Keyring, now: i64) -> Option<Snapshot> {
     match harness {
-        Harness::ClaudeCode => claude::saved(env, now),
+        Harness::ClaudeCode => claude::saved(env, keyring, now),
         Harness::Codex => codex::saved(env, now),
         Harness::Droid | Harness::Antigravity => None,
     }

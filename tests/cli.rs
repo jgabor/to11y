@@ -223,6 +223,37 @@ fn a_refused_sign_in_is_its_own_stale_reason() {
 }
 
 #[test]
+fn on_macos_sign_ins_are_read_through_security() {
+    let sandbox = Sandbox::new("cli-keychain");
+    let security = sandbox.script(
+        "bin/security",
+        r#"case "$*" in
+"find-generic-password -s Claude Code-credentials -a someone -w")
+    echo '{"claudeAiOauth":{"accessToken":"tok","expiresAt":1795447870000}}' ;;
+"find-generic-password -s gemini -a antigravity -w") exit 36 ;;
+*) exit 44 ;;
+esac"#,
+    );
+    let sandbox = sandbox
+        .env("TO11Y_SECURITY", security)
+        .env("USER", "someone");
+    let status = |harness: &str| {
+        let out = run(&sandbox, &["usage_login_status", "--harness", harness]);
+        assert_eq!(out.status.code(), Some(0));
+        json_line(&out)
+    };
+    let claude = status("claude-code");
+    assert_eq!(claude["signed_in"], true, "{claude}");
+    assert_eq!(claude["source"], "keyring");
+    assert_eq!(claude["expires_in"], "1h");
+    assert!(!claude.to_string().contains("tok"), "{claude}");
+    let antigravity = status("antigravity");
+    assert_eq!(antigravity["signed_in"], false, "{antigravity}");
+    assert_eq!(antigravity["reason"], "keyring_locked");
+    assert_eq!(status("droid")["reason"], "not_installed");
+}
+
+#[test]
 fn a_bad_command_line_exits_2_with_the_reason_on_stderr() {
     let sandbox = Sandbox::new("cli-usage");
     for args in [

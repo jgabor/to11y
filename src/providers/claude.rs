@@ -1,5 +1,5 @@
 //! Claude Code: Anthropic's OAuth usage endpoint, with the sign-in Claude
-//! Code stores in `.credentials.json`.
+//! Code stores in `.credentials.json`, or on macOS in the Keychain.
 
 use std::fmt;
 use std::io::{BufReader, Read};
@@ -7,7 +7,7 @@ use std::io::{BufReader, Read};
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 
-use crate::creds;
+use crate::creds::{self, Keyring};
 use crate::env::Env;
 use crate::model::{Credits, Harness, Money, Origin, Snapshot, Unavailable};
 use crate::pace::ALL;
@@ -20,7 +20,7 @@ const URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const MAX_SETTINGS_BYTES: u64 = 32 * 1024 * 1024;
 
 pub fn fetch(cx: &Context, now: i64) -> Result<Snapshot, Failure> {
-    let login = creds::claude(&cx.env)?;
+    let login = creds::claude(&cx.env, &*cx.keyring)?;
     if login.expires_within(now, 0) {
         return Err(Unavailable::SignInExpired.into());
     }
@@ -41,8 +41,8 @@ pub fn fetch(cx: &Context, now: i64) -> Result<Snapshot, Failure> {
 /// asked, as Claude Code's own `cachedUsageUtilization`. It counts only when
 /// it names the account signed in now, Claude Code is signed in, and it
 /// isn't from the future. The account ids are compared, then dropped.
-pub fn saved(env: &Env, now: i64) -> Option<Snapshot> {
-    let login = creds::claude(env).ok()?;
+pub fn saved(env: &Env, keyring: &dyn Keyring, now: i64) -> Option<Snapshot> {
+    let login = creds::claude(env, keyring).ok()?;
     let file = std::fs::File::open(env.claude_json()?).ok()?;
     let reader = BufReader::new(file.take(MAX_SETTINGS_BYTES));
     let settings =
@@ -243,6 +243,7 @@ fn credits(body: &Value) -> Option<Credits> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creds::MemoryKeyring;
     use crate::model::WindowState;
     use serde_json::json;
 
@@ -250,7 +251,6 @@ mod tests {
 
     #[test]
     fn an_expired_sign_in_fails_before_any_request() {
-        use crate::creds::MemoryKeyring;
         use crate::env::Env;
         use std::sync::Arc;
         let dir = crate::testing::TempDir::new("claude-expired");
@@ -382,7 +382,7 @@ mod tests {
             "acct-1",
             (NOW - 90) * 1000 + 500,
         );
-        let snapshot = saved(&home_env(&dir), NOW).unwrap();
+        let snapshot = saved(&home_env(&dir), &MemoryKeyring::default(), NOW).unwrap();
         let answer = parse(&fixture(), NOW - 90).unwrap();
         assert_eq!(snapshot.windows, answer.windows);
         assert_eq!(snapshot.fetched_at, NOW - 90);
@@ -402,20 +402,20 @@ mod tests {
             "acct-new",
             (NOW - 90) * 1000,
         );
-        assert_eq!(saved(&home_env(&dir), NOW), None);
+        assert_eq!(saved(&home_env(&dir), &MemoryKeyring::default(), NOW), None);
     }
 
     #[test]
     fn a_saved_reading_from_the_future_is_ignored() {
         let dir = saved_home("claude-saved-future", "acct-1", "acct-1", (NOW + 90) * 1000);
-        assert_eq!(saved(&home_env(&dir), NOW), None);
+        assert_eq!(saved(&home_env(&dir), &MemoryKeyring::default(), NOW), None);
     }
 
     #[test]
     fn a_saved_reading_needs_claude_code_signed_in() {
         let dir = saved_home("claude-saved-signin", "acct-1", "acct-1", (NOW - 90) * 1000);
         std::fs::remove_file(dir.path().join("home/.claude/.credentials.json")).unwrap();
-        assert_eq!(saved(&home_env(&dir), NOW), None);
+        assert_eq!(saved(&home_env(&dir), &MemoryKeyring::default(), NOW), None);
     }
 
     #[test]
@@ -430,12 +430,12 @@ mod tests {
             "home/.claude.json",
             r#"{"cachedUsageUtilization": {"fetchedAtMs": 1"#,
         );
-        assert_eq!(saved(&home_env(&dir), NOW), None);
+        assert_eq!(saved(&home_env(&dir), &MemoryKeyring::default(), NOW), None);
         dir.write(
             "home/.claude.json",
             r#"{"oauthAccount": null, "cachedUsageUtilization": {"fetchedAtMs": 1, "accountUuid": "a"}}"#,
         );
-        assert_eq!(saved(&home_env(&dir), NOW), None);
+        assert_eq!(saved(&home_env(&dir), &MemoryKeyring::default(), NOW), None);
     }
 
     #[test]
@@ -458,7 +458,7 @@ mod tests {
             claude_config_dir: Some(config),
             ..home_env(&dir)
         };
-        assert!(saved(&env, NOW).is_some());
+        assert!(saved(&env, &MemoryKeyring::default(), NOW).is_some());
     }
 
     #[test]

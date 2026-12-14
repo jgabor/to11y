@@ -23,6 +23,14 @@ pub struct Env {
     /// `<harness>:<label>=<abs_path>` entries.
     pub profiles: Option<String>,
     pub dbus_address: Option<String>,
+    /// The program that reads the macOS Keychain: `/usr/bin/security` on
+    /// macOS, nothing elsewhere. In debug builds `TO11Y_SECURITY` names it
+    /// instead, and a value that isn't an absolute path means no Keychain,
+    /// so tests never reach the real one.
+    pub security: Option<PathBuf>,
+    /// `USER`: the login name, which Claude Code files its Keychain item
+    /// under.
+    pub user: Option<String>,
     pub path: Option<OsString>,
     /// Set in the environment of the `agy` that to11y starts, so a to11y
     /// started by that `agy` doesn't start another.
@@ -57,6 +65,10 @@ pub struct Env {
 impl Env {
     pub fn from_process() -> Self {
         let mut env = Self::from_vars(|name| std::env::var_os(name));
+        let replaced = cfg!(debug_assertions) && std::env::var_os("TO11Y_SECURITY").is_some();
+        if cfg!(target_os = "macos") && !replaced {
+            env.security = Some(PathBuf::from("/usr/bin/security"));
+        }
         env.cwd = std::env::current_dir().ok();
         env.started = Some(env.now());
         env.pid = Some(std::process::id());
@@ -86,6 +98,8 @@ impl Env {
             gemini_home: dir("GEMINI_HOME"),
             profiles: text("TO11Y_PROFILES"),
             dbus_address: text("DBUS_SESSION_BUS_ADDRESS"),
+            security: None,
+            user: text("USER"),
             path: var("PATH").filter(|value| !value.is_empty()),
             no_agy: var("TO11Y_NO_AGY").is_some_and(|value| !value.is_empty()),
             harness: text("TO11Y_HARNESS"),
@@ -102,6 +116,7 @@ impl Env {
         if cfg!(debug_assertions) {
             env.now = text("TO11Y_NOW").and_then(|value| time::parse(&value));
             env.fixtures = dir("TO11Y_FIXTURES");
+            env.security = dir("TO11Y_SECURITY");
         }
         env
     }
@@ -549,6 +564,15 @@ mod tests {
             "antigravity"
         );
         assert_eq!(dotted_gemini.cache_key(Harness::Antigravity), "antigravity");
+    }
+
+    #[test]
+    fn to11y_security_names_the_keychain_program_or_none() {
+        assert_eq!(env(&[("HOME", "/home/u")]).security, None);
+        let stub = env(&[("TO11Y_SECURITY", "/stub/security"), ("USER", "u")]);
+        assert_eq!(stub.security, Some("/stub/security".into()));
+        assert_eq!(stub.user.as_deref(), Some("u"));
+        assert_eq!(env(&[("TO11Y_SECURITY", "none")]).security, None);
     }
 
     #[test]
