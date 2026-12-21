@@ -25,7 +25,43 @@ For the Antigravity IDE, add `"to11y": { "command": "to11y" }` under
 
 ## Tools
 
+The MCP server offers two tools:
+
 | Tool | Answers |
+|---|---|
+| `usage_limits` | How much have I used, and when does it reset? Will it last? What is blocked, and until when? Which plan and credits do I have? Why is that missing? |
+| `token_usage` | How many tokens did I use, by model, project, session, or limit window? |
+
+| Argument | Values |
+|---|---|
+| `harness` | `claude-code`, `codex`, `droid`, `antigravity`, or `all`. Defaults to the agent calling. |
+| `profile` | One of the agent's [accounts](#multiple-accounts). Not with `all`. |
+| `period` | For `token_usage`: `5h`, `24h`, `7d`, or `30d`. Defaults to `24h`. |
+| `by` | For `token_usage`: `model`, `project`, `session`, or `window`. Without it, totals. |
+
+Results are JSON. An argument or a value to11y doesn't know is refused, with
+the ones it does.
+
+In `usage_limits`:
+
+- `blocked` lists the models that can't be used, the limit that blocks them
+  (`by`), and when that ends (`until` and `for`). It is empty when nothing is
+  blocked. A window that has quota left but waits for an exhausted one is
+  `not_exhausted`, and can be used again when that one resets.
+- `credits` is there even when credits are off.
+- A window forecast to run out has `runs_out_at` and `runs_out_in`. One that
+  has just started has `"forecast": "too_early"`.
+- With `all`, `windows` has only the tightest limit of each scope that isn't
+  blocked, and limits forecast to run out.
+
+In `token_usage`, a session and a limit window have their own span. A
+`period` sent with them changes nothing, and `period` in the result says so.
+
+## Command line
+
+The command line has a command for each question:
+
+| Command | Answers |
 |---|---|
 | `usage_limits` | How much of my subscription have I used? |
 | `usage_pace` | Am I using quota too fast? |
@@ -45,16 +81,14 @@ For the Antigravity IDE, add `"to11y": { "command": "to11y" }` under
 | `token_usage_all_harnesses` | How many tokens did each coding agent use? |
 | `token_usage_sources` | Why are token counts missing? |
 
-## Command line
-
 ```sh
 to11y usage_limits --harness claude-code
 to11y usage_limits --harness claude-code --profile work
 to11y token_usage_recent --harness codex --period 7d --pretty
 ```
 
-Run `to11y tools` to list the tools, and `to11y --help` for options and exit
-codes.
+Run `to11y tools` to list the commands, and `to11y --help` for options and
+exit codes.
 
 ## Multiple accounts
 
@@ -70,22 +104,27 @@ to11y can report more than one account per harness:
   folder replaces the auto-discovered label.
 - Pass `profile` (or `--profile NAME` on the command line) to select one
   account. Without it, to11y uses the active directory for the harness.
-- `usage_limits_all_harnesses` and `token_usage_all_harnesses` include one row
-  per profile. Results carry a `profile` field only when a harness has more
-  than one profile or uses a non-default one.
+- `all`, and the `*_all_harnesses` commands, include one row per profile.
+  Results carry a `profile` field only when a harness has more than one
+  profile or uses a non-default one. An MCP result about one of several also
+  lists the `other_profiles`.
 
 ## Stale results
 
-When to11y can't check a harness but has an older reading, a limit tool
-still answers, and its result says so. Read `stale` first:
+When to11y can't check a harness but has an older reading, the limits and
+the tokens by limit window are still answered, and the result says so. Read
+`stale` first:
 
 - Without `stale`, the result is current.
-- With `stale`, the top level holds only `harness`, `profile` (when
-  applicable), and `stale`. The values from the older reading are under
-  `last_known`, with their `age`, so none of them passes for a current one.
-- `rate_limit_status` also gives `"blocked": "unknown"`, and each scope
-  `"blocked": null`. `usage_limits_all_harnesses` does the same for each
-  stale harness.
+- With `stale`, the top level holds only `harness`, `profile` and
+  `other_profiles` (when applicable), `stale`, and what is below. The values
+  from the older reading are under `last_known`, with their `age`, so none of
+  them passes for a current one. Times to come are still counted from now.
+- What is blocked can't be known. The MCP tool `usage_limits` gives
+  `"blocked": "unknown"`. The command `rate_limit_status` does too, with
+  `"blocked": null` for each scope, and `usage_limits_all_harnesses` gives
+  the scopes of each stale harness that way.
+- With `all`, each harness has its own `stale` and `last_known`.
 - `stale` adds `resets_passed` (`"none"`, `"some"`, or `"all"`) when the
   older reading had windows with reset times, and `local_activity_since`
   (`true` or `false`) when the profile has readable local logs. Local logs
@@ -142,16 +181,24 @@ for a minute, or 5 minutes for Claude Code.
 
 | Metric | Budget | Measured |
 |---|---|---|
-| Handshake, including process start | under 10 ms | 0.18 ms |
-| Binary | under 5 MB | 4.1 MB |
-| Memory after `usage_limits_all_harnesses` | under 10 MB | 3.7 MB |
-| `tools/list` | under 2,200 tokens | about 2,140 (8,554 bytes) |
-| `token_usage_recent`, 7 days of Claude Code | under 500 ms | 158 ms |
-| 30 days of Claude Code logs | under 5 s | 4.3 s for 5.2 GB |
-| Memory during that scan | under 64 MB | 35 MB |
+| Handshake, including process start | under 10 ms | 0.1 ms |
+| Binary | under 5 MB | 4.2 MB |
+| Memory after `usage_limits` for `all` | under 10 MB | 2.2 MB |
+| `tools/list` and the server instructions | under 400 tokens | 300 (1,196 bytes) |
+| `usage_limits` for one agent | under 400 tokens | 83 to 336 |
+| `usage_limits` for `all` | under 600 tokens | 489 |
+| `token_usage`, 7 days of Claude Code | under 500 ms | 690 ms for 435 MiB |
+| 30 days of Claude Code logs | under 5 s | 2.2 s for 2.3 GiB |
+| Memory during that scan | under 64 MB | 18 MB |
 
 Measured on x86-64 Linux with the musl build and logs in the page cache.
-Startup reads no files and makes no connections.
+Tokens are counted with `o200k_base`, on the committed fixtures. The memory
+after `usage_limits` is from fixtures too, so without connections to
+providers. Startup reads no files and makes no connections.
+
+`just eval-tools` asks Claude Haiku the questions a person would, over MCP
+and on fixtures, and grades the answers. Name two debug builds to compare
+them.
 
 ## License
 
