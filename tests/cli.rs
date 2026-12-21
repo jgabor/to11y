@@ -1008,3 +1008,24 @@ fn limit_windows_without_logs_have_no_token_counts() {
     assert_eq!(out["windows"][0]["tokens"]["total"], 0);
     assert!(out.get("unavailable").is_none(), "{out}");
 }
+
+#[test]
+fn a_reading_without_windows_leaves_blocks_unknown() {
+    let sandbox = Sandbox::new("cli-no-windows").own_fixtures();
+    // Windows with quota left still say that nothing is blocked.
+    let args = ["rate_limit_status", "--harness", "claude-code"];
+    assert_eq!(json_line(&run(&sandbox, &args))["blocked"], "none");
+    sandbox.fixture(
+        "codex.json",
+        r#"{"rate_limit": {"allowed": false, "limit_reached": true}}"#,
+    );
+    sandbox.fixture("droid.json", r#"{"limits": {}}"#);
+    for harness in ["codex", "droid"] {
+        let out = run(&sandbox, &["rate_limit_status", "--harness", harness]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            json_line(&out),
+            json!({"harness": harness, "blocked": "unknown", "scopes": []})
+        );
+    }
+}

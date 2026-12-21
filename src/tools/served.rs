@@ -342,7 +342,14 @@ fn limits(
         .filter(|scope| scope.blocked)
         .map(|scope| block(scope, &assessed, until))
         .collect();
-    out.insert("blocked".to_owned(), blocked.into());
+    // Without a window to tell by, an empty list would say that nothing is
+    // blocked.
+    let blocked = if scopes.is_empty() {
+        json!("unknown")
+    } else {
+        blocked.into()
+    };
+    out.insert("blocked".to_owned(), blocked);
     let plan = snapshot.plan.as_deref().unwrap_or("not reported");
     out.insert("plan".to_owned(), json!(plan));
     put(&mut out, "tier", json!(snapshot.tier));
@@ -653,6 +660,25 @@ mod tests {
         assert_eq!(out["windows"][0]["tokens"]["total"], 0);
         assert!(out["windows"][1]["note"].is_string());
         assert!(out.get("unavailable").is_none(), "{out}");
+    }
+
+    #[test]
+    fn a_reading_without_windows_never_says_nothing_is_blocked() {
+        let (_dir, tools) = codex_tools(
+            "served-no-windows",
+            json!({"rate_limit": {"allowed": false, "limit_reached": true}}),
+        );
+        for harness in ["codex", "all"] {
+            let (out, error) = ask(&tools, LIMITS, json!({"harness": harness}));
+            assert!(!error, "{out}");
+            let row = if harness == "all" {
+                &out["harnesses"][1]
+            } else {
+                &out
+            };
+            assert_eq!(row["blocked"], "unknown", "{out}");
+            assert_eq!(row["windows"], json!([]));
+        }
     }
 
     #[test]

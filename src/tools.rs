@@ -878,7 +878,10 @@ fn tightest(assessed: &[Assessed], scopes: &[Scope]) -> Value {
 fn blocked(out: &mut Map<String, Value>, scopes: &[Scope], now: i64) {
     let count = scopes.iter().filter(|s| s.blocked).count();
     let all = scopes.iter().any(|s| s.blocked && s.name == pace::ALL);
-    let state = if count == 0 {
+    let state = if scopes.is_empty() {
+        // The provider sent no windows to tell by.
+        "unknown"
+    } else if count == 0 {
         "none"
     } else if all || count == scopes.len() {
         "all"
