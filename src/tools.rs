@@ -1,6 +1,9 @@
-//! The seventeen tools. Each answers one question, so an agent searching for a
-//! tool finds the one that answers it. Results are compact JSON in a text
-//! block, with relative times so the agent does no date math.
+//! The seventeen commands, one question each, and what they share with the two
+//! MCP tools in `served`: readings, accounts, and the shape of a stale
+//! result. Results are compact JSON in a text block, with relative times so
+//! an agent does no date math.
+
+pub mod served;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
@@ -168,7 +171,8 @@ pub fn check(name: &str, arguments: &Value) -> Result<bool, String> {
     Ok(tool.args.harness())
 }
 
-/// The `tools/list` result.
+/// What `to11y tools` prints: the commands, in the form of an MCP
+/// `tools/list` result.
 pub fn list() -> Value {
     let names: Vec<&str> = Harness::ALL.iter().map(|h| h.name()).collect();
     let periods: Vec<&str> = Period::ALL.iter().map(|p| p.name()).collect();
@@ -218,6 +222,9 @@ pub fn list() -> Value {
     json!({ "tools": tools })
 }
 
+/// An account to report on, and whether its results name the profile.
+type Target = (Harness, Profile, bool);
+
 pub struct Tools {
     env: Arc<Env>,
     cache: Cache,
@@ -264,9 +271,8 @@ impl Tools {
         }
     }
 
-    /// A `tools/call` result. `client` is the calling harness's MCP client
-    /// name, if known.
-    pub fn call(&self, name: &str, arguments: &Value, client: Option<&str>) -> Value {
+    /// Runs a command. The result has the form of an MCP `tools/call` result.
+    pub fn call(&self, name: &str, arguments: &Value) -> Value {
         let now = self.env.now();
         let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
             return failure(&format!("Unknown tool: {name}"));
@@ -281,7 +287,7 @@ impl Tools {
             "token_usage_all_harnesses" => return answer(report::all_harnesses(env, now, period)),
             _ => {}
         }
-        let harness = match self.harness(named, client) {
+        let harness = match self.harness(named, None) {
             Ok(harness) => harness,
             Err(message) => return failure(&message),
         };
@@ -327,22 +333,11 @@ impl Tools {
             return unavailable(harness, label, &why);
         };
         let (assessed, scopes) = pace::assess(&snapshot.windows, now);
-        let age = time::duration(now - snapshot.fetched_at);
         // What the reading says. Current, it is the result; stale, it goes
         // under `last_known`, so no old value passes for a current one.
         let mut body = Map::new();
         if snapshot.origin == Origin::Saved {
-            body.insert(
-                "saved_copy".to_owned(),
-                json!({
-                    "age": age,
-                    "message": format!(
-                        "This is the reading {} saved, not one to11y asked {} for.",
-                        harness.name(),
-                        harness.provider(),
-                    ),
-                }),
-            );
+            body.insert("saved_copy".to_owned(), saved_copy(harness, snapshot, now));
         }
         let windows = |f: &dyn Fn(&Assessed) -> Value| -> Value {
             assessed.iter().map(f).collect::<Vec<_>>().into()
@@ -381,30 +376,11 @@ impl Tools {
         if let Some(name) = label {
             out.insert("profile".to_owned(), json!(name));
         }
-        match &reading.failure {
-            None => out.extend(body),
-            Some(why) => {
-                annotate_stale_body(&mut body, &snapshot.windows, &scopes, now);
-                let activity =
-                    tokens::local_activity_since(harness, &profile.env, snapshot.fetched_at, now);
-                out.insert(
-                    "stale".to_owned(),
-                    stale_info(
-                        age.clone(),
-                        why,
-                        Some(harness),
-                        &snapshot.windows,
-                        now,
-                        activity,
-                    ),
-                );
-                if name == "rate_limit_status" {
-                    out.insert("blocked".to_owned(), json!("unknown"));
-                    out.insert("scopes".to_owned(), unknown(&scopes));
-                }
-                out.insert("last_known".to_owned(), last_known(age, body));
-            }
+        if name == "rate_limit_status" && reading.failure.is_some() {
+            out.insert("blocked".to_owned(), json!("unknown"));
+            out.insert("scopes".to_owned(), unknown(&scopes));
         }
+        place(&mut out, body, None, &reading, &profile.env, now, true);
         result(Value::Object(out), false)
     }
 
@@ -442,8 +418,9 @@ impl Tools {
         )
     }
 
-    fn all_harnesses(&self, now: i64) -> Value {
-        let mut targets: Vec<(Harness, Profile, bool)> = Vec::new();
+    /// Every profile of every harness.
+    fn targets(&self) -> Vec<Target> {
+        let mut targets = Vec::new();
         for harness in Harness::ALL {
             let list = profiles::list(&self.env, harness);
             let multi = list.len() > 1;
@@ -452,13 +429,18 @@ impl Tools {
                 targets.push((harness, profile, show));
             }
         }
-        let readings: Vec<(Harness, Profile, bool, Reading)> = std::thread::scope(|scope| {
+        targets
+    }
+
+    /// A reading of each target, all taken at the same time.
+    fn readings(&self, targets: Vec<Target>, now: i64) -> Vec<(Target, Reading)> {
+        std::thread::scope(|scope| {
             let handles: Vec<_> = targets
                 .into_iter()
-                .map(|(harness, profile, show)| {
+                .map(|target| {
                     scope.spawn(move || {
-                        let reading = self.reading(harness, &profile, now);
-                        (harness, profile, show, reading)
+                        let reading = self.reading(target.0, &target.1, now);
+                        (target, reading)
                     })
                 })
                 .collect();
@@ -466,59 +448,40 @@ impl Tools {
                 .into_iter()
                 .map(|handle| handle.join().expect("a reading doesn't panic"))
                 .collect()
-        });
+        })
+    }
+
+    fn all_harnesses(&self, now: i64) -> Value {
+        let readings = self.readings(self.targets(), now);
         let harnesses: Vec<Value> = readings
             .iter()
-            .map(|(harness, profile, show, reading)| {
+            .map(|((harness, profile, show), reading)| {
                 let mut out = Map::new();
                 out.insert("harness".to_owned(), json!(harness.name()));
                 if *show {
                     out.insert("profile".to_owned(), json!(profile.name));
                 }
-                match (&reading.snapshot, &reading.failure) {
-                    (None, why) => {
-                        let why = why.clone().unwrap_or(Unavailable::NotSignedIn);
-                        out.insert("unavailable".to_owned(), json!(why.kind()));
-                    }
-                    (Some(snapshot), why) => {
-                        let age = time::duration(now - snapshot.fetched_at);
-                        let mut body = Map::new();
-                        if snapshot.origin == Origin::Saved {
-                            body.insert("saved_copy".to_owned(), json!({ "age": age }));
-                        }
-                        let (assessed, scopes) = pace::assess(&snapshot.windows, now);
-                        let rows: Vec<Value> = scopes
-                            .iter()
-                            .map(|scope| summary(&assessed, scope, now))
-                            .collect();
-                        body.insert("scopes".to_owned(), rows.into());
-                        match why {
-                            None => out.extend(body),
-                            Some(why) => {
-                                annotate_stale_body(&mut body, &snapshot.windows, &scopes, now);
-                                let activity = tokens::local_activity_since(
-                                    *harness,
-                                    &profile.env,
-                                    snapshot.fetched_at,
-                                    now,
-                                );
-                                out.insert(
-                                    "stale".to_owned(),
-                                    stale_info(
-                                        age.clone(),
-                                        why,
-                                        None,
-                                        &snapshot.windows,
-                                        now,
-                                        activity,
-                                    ),
-                                );
-                                out.insert("scopes".to_owned(), unknown(&scopes));
-                                out.insert("last_known".to_owned(), last_known(age, body));
-                            }
-                        }
-                    }
+                let Some(snapshot) = &reading.snapshot else {
+                    let why = reading.failure.as_ref();
+                    let why = why.unwrap_or(&Unavailable::NotSignedIn);
+                    out.insert("unavailable".to_owned(), json!(why.kind()));
+                    return Value::Object(out);
+                };
+                let mut body = Map::new();
+                if snapshot.origin == Origin::Saved {
+                    let age = time::duration(now - snapshot.fetched_at);
+                    body.insert("saved_copy".to_owned(), json!({ "age": age }));
                 }
+                let (assessed, scopes) = pace::assess(&snapshot.windows, now);
+                let rows: Vec<Value> = scopes
+                    .iter()
+                    .map(|scope| summary(&assessed, scope, now))
+                    .collect();
+                body.insert("scopes".to_owned(), rows.into());
+                if reading.failure.is_some() {
+                    out.insert("scopes".to_owned(), unknown(&scopes));
+                }
+                place(&mut out, body, None, reading, &profile.env, now, false);
                 Value::Object(out)
             })
             .collect();
@@ -629,17 +592,17 @@ fn harness_names() -> String {
     names.join(", ")
 }
 
+fn period_names() -> String {
+    let names: Vec<&str> = Period::ALL.iter().map(|p| p.name()).collect();
+    names.join(", ")
+}
+
 /// The harness, profile, and period in a tool's arguments. Missing ones are
 /// `None` and the default period.
 fn parse_arguments(
     tool: &Tool,
     arguments: &Value,
 ) -> Result<(Option<Harness>, Option<String>, Period), String> {
-    let map = match arguments {
-        Value::Null => return Ok((None, None, Period::Day)),
-        Value::Object(map) => map,
-        _ => return Err("Arguments must be an object.".to_owned()),
-    };
     let mut allowed = Vec::new();
     if tool.args.harness() {
         allowed.push("harness");
@@ -648,42 +611,69 @@ fn parse_arguments(
     if tool.args.period() {
         allowed.push("period");
     }
+    let map = known_arguments(tool.name, &allowed, arguments)?;
+    let harness =
+        match text(&map, "harness") {
+            None => None,
+            Some(Ok(name)) => Some(Harness::parse(name).ok_or_else(|| {
+                format!("Unknown harness {name}. Use one of: {}.", harness_names())
+            })?),
+            Some(Err(())) => return Err(format!("harness must be one of: {}.", harness_names())),
+        };
+    let period = parse_period(&map)?.unwrap_or(Period::Day);
+    Ok((harness, parse_profile(&map)?, period))
+}
+
+/// The arguments as an object, all of them ones the tool takes.
+fn known_arguments(
+    tool: &str,
+    allowed: &[&str],
+    arguments: &Value,
+) -> Result<Map<String, Value>, String> {
+    let map = match arguments {
+        Value::Null => return Ok(Map::new()),
+        Value::Object(map) => map,
+        _ => return Err("Arguments must be an object.".to_owned()),
+    };
     if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(if allowed.is_empty() {
-            format!("{} takes no arguments.", tool.name)
+            format!("{tool} takes no arguments.")
         } else {
             format!(
-                "Unknown argument {key}. {} takes: {}.",
-                tool.name,
+                "Unknown argument {key}. {tool} takes: {}.",
                 allowed.join(", ")
             )
         });
     }
-    let harness =
-        match map.get("harness") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) => Some(Harness::parse(name).ok_or_else(|| {
-                format!("Unknown harness {name}. Use one of: {}.", harness_names())
-            })?),
-            Some(_) => return Err(format!("harness must be one of: {}.", harness_names())),
-        };
-    let profile = match map.get("profile") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(name)) if !name.is_empty() => Some(name.clone()),
-        Some(Value::String(_)) => return Err("profile must not be empty.".to_owned()),
-        Some(_) => return Err("profile must be a string.".to_owned()),
-    };
-    let periods = || {
-        let names: Vec<&str> = Period::ALL.iter().map(|p| p.name()).collect();
-        names.join(", ")
-    };
-    let period = match map.get("period") {
-        None | Some(Value::Null) => Period::Day,
-        Some(Value::String(name)) => Period::parse(name)
-            .ok_or_else(|| format!("Unknown period {name}. Use one of: {}.", periods()))?,
-        Some(_) => return Err(format!("period must be one of: {}.", periods())),
-    };
-    Ok((harness, profile, period))
+    Ok(map.clone())
+}
+
+/// An argument that has to be a string: `None` when it is missing or null,
+/// and an error when it is something else.
+fn text<'a>(map: &'a Map<String, Value>, key: &str) -> Option<Result<&'a str, ()>> {
+    match map.get(key)? {
+        Value::Null => None,
+        value => Some(value.as_str().ok_or(())),
+    }
+}
+
+fn parse_profile(map: &Map<String, Value>) -> Result<Option<String>, String> {
+    match text(map, "profile") {
+        None => Ok(None),
+        Some(Ok("")) => Err("profile must not be empty.".to_owned()),
+        Some(Ok(name)) => Ok(Some(name.to_owned())),
+        Some(Err(())) => Err("profile must be a string.".to_owned()),
+    }
+}
+
+fn parse_period(map: &Map<String, Value>) -> Result<Option<Period>, String> {
+    match text(map, "period") {
+        None => Ok(None),
+        Some(Ok(name)) => Period::parse(name)
+            .map(Some)
+            .ok_or_else(|| format!("Unknown period {name}. Use one of: {}.", period_names())),
+        Some(Err(())) => Err(format!("period must be one of: {}.", period_names())),
+    }
 }
 
 fn answer((value, is_error): report::Answer) -> Value {
@@ -912,6 +902,54 @@ fn unknown(scopes: &[Scope]) -> Value {
         .into()
 }
 
+/// Says a reading is the copy the harness saved.
+fn saved_copy(harness: Harness, snapshot: &Snapshot, now: i64) -> Value {
+    json!({
+        "age": time::duration(now - snapshot.fetched_at),
+        "message": format!(
+            "This is the reading {} saved, not one to11y asked {} for.",
+            harness.name(),
+            harness.provider(),
+        ),
+    })
+}
+
+/// Adds what a reading says, `body`, to a result: as it is when the reading
+/// is current, and under `last_known`, next to `stale`, when it isn't.
+/// `shown` is which of the reading's windows each row of `windows` in the
+/// body is about. `None` is every one, in order. `explain` adds the message
+/// about why.
+fn place(
+    out: &mut Map<String, Value>,
+    mut body: Map<String, Value>,
+    shown: Option<&[usize]>,
+    reading: &Reading,
+    env: &Env,
+    now: i64,
+    explain: bool,
+) {
+    let (Some(why), Some(snapshot)) = (&reading.failure, &reading.snapshot) else {
+        return out.extend(body);
+    };
+    let harness = snapshot.harness;
+    let age = time::duration(now - snapshot.fetched_at);
+    let (_, scopes) = pace::assess(&snapshot.windows, now);
+    annotate_stale_body(&mut body, shown, &snapshot.windows, &scopes, now);
+    let activity = tokens::local_activity_since(harness, env, snapshot.fetched_at, now);
+    out.insert(
+        "stale".to_owned(),
+        stale_info(
+            age.clone(),
+            why,
+            explain.then_some(harness),
+            &snapshot.windows,
+            now,
+            activity,
+        ),
+    );
+    out.insert("last_known".to_owned(), last_known(age, body));
+}
+
 /// What a stale reading said, `age` ago.
 fn last_known(age: String, body: Map<String, Value>) -> Value {
     let mut last = Map::new();
@@ -971,15 +1009,21 @@ fn resets_passed_summary(windows: &[Window], now: i64) -> Option<&'static str> {
 }
 
 /// Adds stale-only `reset_passed` and `depleted_until` facts to the window and
-/// scope rows inside `last_known`.
+/// scope rows inside `last_known`. Rows are matched to windows by position,
+/// since two windows can have the same id.
 fn annotate_stale_body(
     body: &mut Map<String, Value>,
+    shown: Option<&[usize]>,
     windows: &[Window],
     scopes: &[Scope],
     now: i64,
 ) {
     if let Some(Value::Array(rows)) = body.get_mut("windows") {
-        for (row, window) in rows.iter_mut().zip(windows) {
+        let about: Vec<&Window> = match shown {
+            Some(shown) => shown.iter().map(|&index| &windows[index]).collect(),
+            None => windows.iter().collect(),
+        };
+        for (row, window) in rows.iter_mut().zip(about) {
             let Some(map) = row.as_object_mut() else {
                 continue;
             };
@@ -1041,11 +1085,11 @@ fn summary(assessed: &[Assessed], scope: &Scope, now: i64) -> Value {
 mod tests {
     use super::*;
 
-    const NOW: i64 = 1_795_444_270; // 2026-11-23T14:31:10Z
+    pub(super) const NOW: i64 = 1_795_444_270; // 2026-11-23T14:31:10Z
 
     /// Tools that read the committed fixtures at the fixture time, with no
     /// home, cache directory, or keyring.
-    fn tools() -> Tools {
+    pub(super) fn tools() -> Tools {
         Tools::new(Env {
             now: Some(NOW),
             fixtures: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures").into()),
@@ -1055,7 +1099,7 @@ mod tests {
 
     /// The JSON inside a result's text block, and whether it is an error.
     fn call(tools: &Tools, name: &str, arguments: Value) -> (Value, bool) {
-        let result = tools.call(name, &arguments, None);
+        let result = tools.call(name, &arguments);
         let text = result["content"][0]["text"].as_str().unwrap();
         (
             serde_json::from_str(text).unwrap(),
@@ -1064,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_list_is_small_and_every_tool_is_read_only() {
+    fn every_command_is_listed_as_read_only() {
         let list = list();
         let tools = list["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 17);
@@ -1072,8 +1116,6 @@ mod tests {
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
             assert!(tool["description"].as_str().unwrap().len() < 160);
         }
-        // About four bytes to a token: 2,200 tokens is about 8,800 bytes.
-        assert!(list.to_string().len() < 8_800, "{}", list.to_string().len());
     }
 
     #[test]
@@ -1152,17 +1194,6 @@ mod tests {
         assert!(error, "{out}");
         let (_, error) = call(&tools(), "usage_limits", json!({"model": "x"}));
         assert!(error);
-    }
-
-    #[test]
-    fn the_calling_harness_is_the_default() {
-        let tools = tools();
-        let result = tools.call("subscription_plan", &Value::Null, Some("codex-mcp-client"));
-        let text = result["content"][0]["text"].as_str().unwrap();
-        let out: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(out["harness"], "codex");
-        assert_eq!(out["plan"], "free");
-        assert_eq!(detect("some-editor"), None);
     }
 
     /// The `clientInfo.name` each harness sent on 2026-11-23: Claude Code
@@ -1264,7 +1295,7 @@ mod tests {
     /// A copy of the fixture home with logs for all four harnesses, and
     /// tools that read it as Claude Code's session `planted-session-claude`
     /// started in `/work/app`.
-    fn log_tools() -> (crate::testing::TempDir, Tools) {
+    pub(super) fn log_tools() -> (crate::testing::TempDir, Tools) {
         let dir = crate::testing::TempDir::new(&format!("tools-logs-{}", next_id()));
         let home = dir.copy(
             std::path::Path::new(concat!(
@@ -1591,7 +1622,7 @@ mod tests {
                 vec![Value::Null]
             };
             for arguments in harnesses {
-                let text = tools.call(tool.name, &arguments, None).to_string();
+                let text = tools.call(tool.name, &arguments).to_string();
                 for secret in [
                     "user-fixture",
                     "00000000-0000-4000-8000",

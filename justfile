@@ -40,6 +40,13 @@ check:
 oracle-tokens ccusage *args: build
     python3 -I scripts/oracle_tokens.py {{ccusage}} {{args}}
 
+# Ask Claude Haiku questions that to11y's MCP tools should answer, and grade
+# what it says. Costs a few cents and needs Claude Code signed in; to11y
+# itself sees only fixtures. Name two debug builds to compare them, or pass
+# `--only blocked,credits`. See the script for the other options.
+eval-tools *args: build
+    python3 -I scripts/eval_tools.py {{args}}
+
 # Package the crate and build it as crates.io would, without publishing.
 publish-check:
     cargo publish --dry-run --locked

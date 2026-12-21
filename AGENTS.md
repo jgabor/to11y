@@ -11,9 +11,10 @@ budgets.
 | File | Role |
 |---|---|
 | `src/main.rs` | Arguments, then the server on stdin and stdout, or the command line |
-| `src/cli.rs` | `to11y <tool>` and `to11y tools`: flags, one JSON document, exit status |
+| `src/cli.rs` | `to11y <command>` and `to11y tools`: flags, one JSON document, exit status |
 | `src/mcp.rs` | JSON-RPC framing, the legacy `initialize` lifecycle, and 2026-07-28 |
-| `src/tools.rs` | The seventeen tools, their arguments, harness detection, result shapes |
+| `src/tools.rs` | The seventeen commands, their arguments and result shapes, readings, harness detection |
+| `src/tools/served.rs` | The two MCP tools, `usage_limits` and `token_usage`, and the server instructions |
 | `src/model.rs` | `Harness`, `Window`, `Snapshot`, `Credits`, `Unavailable` |
 | `src/pace.rs` | Pacing and scope rollups, pure functions of a window and `now` |
 | `src/profiles.rs` | Multiple accounts per harness: `TO11Y_PROFILES`, T3 Code discovery, selection |
@@ -25,13 +26,14 @@ budgets.
 | `src/base64.rs`, `src/time.rs` | Base64 decoding, RFC 3339 and durations |
 | `src/tokens/mod.rs` | `Tokens`, `Event`, `Period`, the parallel log scan and dedupe |
 | `src/tokens/<harness>.rs` | One module per harness: `files(env)` and a pure `parse(reader, path)` |
-| `src/tokens/report.rs` | The JSON of each token tool, project names, scope to model |
+| `src/tokens/report.rs` | The JSON of each token command and of `token_usage`, project names, scope to model |
 | `src/env.rs` | The environment, read once at startup |
 | `tests/mcp.rs` | The built binary driven by rmcp's client and by raw transcripts |
 | `tests/cli.rs` | The built binary run as a command: output and exit status |
 | `tests/fixtures/` | Redacted real provider answers, captured at 2026-11-23T14:31:10Z |
 | `tests/fixtures/logs/home/` | Synthetic logs for all four harnesses, with planted ids |
 | `scripts/oracle_tokens.py` | `just oracle-tokens`: token totals on real logs against ccusage |
+| `scripts/eval_tools.py` | `just eval-tools`: a small model's answers over MCP, on fixtures, graded |
 
 ## Commands
 
@@ -41,6 +43,11 @@ budgets.
 - Oldest supported Rust: `just msrv`.
 - After changing a log parser: `just oracle-tokens <ccusage binary>` on real
   logs. It must pass for 7 and 30 days.
+- After changing an MCP tool, its description, its result, or the server
+  instructions: `just eval-tools`. Compare with a debug build of main by
+  naming both. Read the wrong answers it prints. When the grading is at
+  fault, fix it in the script; when to11y is, don't fit the wording to one
+  question. It costs a few cents, so it isn't part of `just check`.
 - On Linux the tests need `dbus-daemon` on `PATH`. On macOS the D-Bus test
   is ignored.
 
@@ -68,6 +75,8 @@ budgets.
   exiting. The Security framework calls that read no item,
   `SecKeychainGetStatus` and `SessionGetInfo`, are allowed, and `find`
   asks them first.
+- Every MCP session pays for the tool definitions, the server
+  instructions, and each result. Keep them short.
 - Server mode: only MCP messages go to stdout, one per line. Command line:
   one JSON document on stdout. Logs and usage errors go to stderr.
 - `TO11Y_NOW`, `TO11Y_FIXTURES`, `TO11Y_SECURITY`, and

@@ -1,5 +1,6 @@
-//! The JSON each token tool returns. Results never name a file, a session
-//! id, or an account: projects are shown as masked working directories.
+//! The JSON of the token commands and of the MCP tool `token_usage`. Results
+//! never name a file, a session id, or an account: projects are shown as
+//! masked working directories.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,62 +11,71 @@ use super::{
     Event, Period, Scan, Tokens, antigravity, claude, codex, droid, list, scan, scan_files,
 };
 use crate::env::{Env, normalize_path};
-use crate::model::{Harness, Snapshot, WindowState};
+use crate::model::{Harness, Snapshot, Window, WindowState};
 use crate::providers::slug;
 use crate::time;
 
-/// How many projects `by_project` lists before folding the rest.
+/// How many projects a breakdown lists before folding the rest.
 const TOP_PROJECTS: usize = 10;
+
+/// Said of a Droid session.
+pub(crate) const DROID_TOTAL: &str = "Droid keeps one total for a session, not one for each model. \
+Models other than the selected one may have used some of it.";
+/// Said of a Claude Code session.
+const RESUMED: &str = "A resumed session includes the history it copied.";
+/// Said of Antigravity's projects.
+const NO_PROJECTS: &str = "Antigravity's transcripts don't record the working directory.";
+/// Said of a limit window whose models aren't in the logs.
+const NO_MODEL: &str = "No model in the logs matched this limit's scope.";
 
 /// A tool's answer, and whether it is an error.
 pub type Answer = (Value, bool);
 
+/// What `token_usage` can break a total down by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Model,
+    Project,
+    Session,
+    Window,
+}
+
+impl By {
+    pub const ALL: [By; 4] = [By::Model, By::Project, By::Session, By::Window];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            By::Model => "model",
+            By::Project => "project",
+            By::Session => "session",
+            By::Window => "window",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<By> {
+        By::ALL.into_iter().find(|by| by.name() == name)
+    }
+}
+
 pub fn recent(harness: Harness, env: &Env, now: i64, period: Period) -> Answer {
     with_scan(harness, env, now, period, |out, scan| {
-        out.insert("tokens".to_owned(), totals(harness, scan.events.iter()));
+        out.insert("tokens".to_owned(), totals(harness, &scan.events));
     })
 }
 
 pub fn by_model(harness: Harness, env: &Env, now: i64, period: Period) -> Answer {
     with_scan(harness, env, now, period, |out, scan| {
-        let rows = grouped(harness, &scan.events, |e| e.model.clone(), "model");
-        out.insert("models".to_owned(), rows.into());
+        let rows = rows(models(&scan.events), "model", harness, tokens_json);
+        out.insert("models".to_owned(), rows);
     })
 }
 
 pub fn by_project(harness: Harness, env: &Env, now: i64, period: Period) -> Answer {
     with_scan(harness, env, now, period, |out, scan| {
-        let mut rows = grouped(
-            harness,
-            &scan.events,
-            |e| {
-                e.project
-                    .as_deref()
-                    .map_or("unknown".to_owned(), |p| project_name(p, env))
-            },
-            "project",
-        );
-        if rows.len() > TOP_PROJECTS {
-            let rest: Vec<Value> = rows.split_off(TOP_PROJECTS);
-            let mut other = Tokens::default();
-            let mut requests = 0;
-            for row in &rest {
-                other.add(&from_json(row));
-                requests += row["requests"].as_u64().unwrap_or(0) as usize;
-            }
-            let mut row = tokens_json(harness, &other, requests);
-            row.insert(
-                "project".to_owned(),
-                json!(format!("{} others", rest.len())),
-            );
-            rows.push(Value::Object(row));
-        }
-        out.insert("projects".to_owned(), rows.into());
+        let rows = rows(projects(&scan.events, env), "project", harness, tokens_json);
+        out.insert("projects".to_owned(), rows);
         if harness == Harness::Antigravity {
-            out.insert(
-                "note".to_owned(),
-                json!("Antigravity's transcripts don't record the working directory."),
-            );
+            out.insert("note".to_owned(), json!(NO_PROJECTS));
         }
     })
 }
@@ -93,20 +103,28 @@ pub fn all_harnesses(env: &Env, now: i64, period: Period) -> Answer {
     (json!({ "period": period.name(), "harnesses": rows }), false)
 }
 
-/// The tokens of the session that's calling.
-pub fn session(harness: Harness, env: &Env, now: i64) -> Answer {
-    let mut out = header(harness);
+/// The session that's calling, or the closest match a harness allows.
+enum Session {
+    Events {
+        events: Vec<Event>,
+        matched_by: &'static str,
+    },
+    /// Droid's own total, which counts no requests.
+    Total(droid::SessionTotal),
+}
+
+const DROID_MATCH: &str = "the latest Droid session";
+
+fn find_session(harness: Harness, env: &Env) -> Result<Session, &'static str> {
     let (events, matched_by) = match harness {
         Harness::ClaudeCode => {
-            let found = claude::current_session(env)
+            let (id, matched_by) = claude::current_session(env)
                 .map(|id| (id, "the session Claude Code is in now"))
                 .or_else(|| {
                     let id = env.claude_session_id.clone()?;
                     Some((id, "the session id Claude Code passed at start"))
-                });
-            let Some((id, matched_by)) = found else {
-                return no_session(harness, "Claude Code didn't pass a session id to to11y.");
-            };
+                })
+                .ok_or("Claude Code didn't pass a session id to to11y.")?;
             let files = claude::session_files(env, &id);
             (scan_files(harness, &files).events, matched_by)
         }
@@ -116,32 +134,17 @@ pub fn session(harness: Harness, env: &Env, now: i64) -> Answer {
                 "the Codex session in this directory that started to11y",
             ),
             (Some(events), true) => (events, "the latest Codex session in this directory"),
-            (None, false) => {
-                return no_session(harness, "No Codex session in this directory started to11y.");
-            }
-            (None, true) => {
-                return no_session(harness, "No Codex session started in this directory.");
-            }
+            (None, false) => return Err("No Codex session in this directory started to11y."),
+            (None, true) => return Err("No Codex session started in this directory."),
         },
         Harness::Droid => {
-            let Some(total) = droid::latest_session(env) else {
-                return no_session(harness, "No Droid session total was found.");
-            };
-            out.insert("matched_by".to_owned(), json!("the latest Droid session"));
-            out.insert(
-                "updated".to_owned(),
-                json!(format!("{} ago", time::duration(now - total.updated))),
-            );
-            put(&mut out, "model", json!(total.model));
-            let mut tokens = tokens_json(harness, &total.tokens, 0);
-            tokens.remove("requests");
-            out.insert("tokens".to_owned(), Value::Object(tokens));
-            return (Value::Object(out), false);
+            return droid::latest_session(env)
+                .map(Session::Total)
+                .ok_or("No Droid session total was found.");
         }
         Harness::Antigravity => {
-            let Some(dir) = antigravity::latest_conversation(env) else {
-                return no_session(harness, "No Antigravity conversation was found.");
-            };
+            let dir = antigravity::latest_conversation(env)
+                .ok_or("No Antigravity conversation was found.")?;
             let files = antigravity::conversation_files(&dir);
             (
                 scan_files(harness, &files).events,
@@ -149,23 +152,37 @@ pub fn session(harness: Harness, env: &Env, now: i64) -> Answer {
             )
         }
     };
-    out.insert("matched_by".to_owned(), json!(matched_by));
-    out.insert("tokens".to_owned(), totals(harness, events.iter()));
-    out.insert(
-        "models".to_owned(),
-        grouped(harness, &events, |e| e.model.clone(), "model").into(),
-    );
-    if let Some(first) = events.iter().map(|e| e.at).min() {
-        out.insert(
-            "started".to_owned(),
-            json!(format!("{} ago", time::duration(now - first))),
-        );
-    }
-    if harness == Harness::ClaudeCode {
-        out.insert(
-            "note".to_owned(),
-            json!("A resumed session includes the history it copied."),
-        );
+    Ok(Session::Events { events, matched_by })
+}
+
+/// The tokens of the session that's calling.
+pub fn session(harness: Harness, env: &Env, now: i64) -> Answer {
+    let found = match find_session(harness, env) {
+        Ok(found) => found,
+        Err(message) => return no_session(harness, message),
+    };
+    let mut out = header(harness);
+    match found {
+        Session::Total(total) => {
+            out.insert("matched_by".to_owned(), json!(DROID_MATCH));
+            out.insert("updated".to_owned(), ago(now, total.updated));
+            put(&mut out, "model", json!(total.model));
+            let mut tokens = tokens_json(harness, &total.tokens, 0);
+            tokens.remove("requests");
+            out.insert("tokens".to_owned(), Value::Object(tokens));
+        }
+        Session::Events { events, matched_by } => {
+            out.insert("matched_by".to_owned(), json!(matched_by));
+            out.insert("tokens".to_owned(), totals(harness, &events));
+            let rows = rows(models(&events), "model", harness, tokens_json);
+            out.insert("models".to_owned(), rows);
+            if let Some(first) = events.iter().map(|e| e.at).min() {
+                out.insert("started".to_owned(), ago(now, first));
+            }
+            if harness == Harness::ClaudeCode {
+                out.insert("note".to_owned(), json!(RESUMED));
+            }
+        }
     }
     (Value::Object(out), false)
 }
@@ -206,8 +223,52 @@ fn codex_session(env: &Env) -> Option<Vec<Event>> {
     Some(events)
 }
 
-/// Tokens spent in each running limit window: since `resets_at` minus the
-/// window's length, by the models the window limits.
+/// A limit window, and the tokens spent in it.
+struct Spent {
+    window: Window,
+    /// When a running window began: `resets_at` minus its length.
+    began: Option<i64>,
+    /// The tokens and requests of the models it limits. `None` when a scoped
+    /// window matches no model in the logs.
+    tokens: Option<(Tokens, usize)>,
+}
+
+/// Tokens spent in each limit window since it began, by the models the
+/// window limits.
+fn spent(harness: Harness, env: &Env, now: i64, snapshot: &Snapshot) -> Vec<Spent> {
+    let windows: Vec<Window> = snapshot.windows.iter().map(|w| w.at(now)).collect();
+    let start = |w: &Window| -> Option<i64> {
+        (w.state == WindowState::Running)
+            .then(|| Some(w.resets_at? - i64::from(w.window_minutes?) * 60))
+            .flatten()
+    };
+    let since = windows.iter().filter_map(start).min().unwrap_or(now);
+    let found = scan(harness, env, since, now);
+    let scopes: Vec<&str> = snapshot
+        .windows
+        .iter()
+        .map(|w| w.scope.as_str())
+        .filter(|s| *s != "all")
+        .collect();
+    windows
+        .into_iter()
+        .map(|window| {
+            let began = start(&window);
+            let all = window.scope == "all";
+            let (tokens, requests) = sum(found.events.iter().filter(|e| {
+                began.is_some_and(|began| e.at >= began)
+                    && (all || best_scope(&e.model, &scopes) == Some(window.scope.as_str()))
+            }));
+            Spent {
+                tokens: (all || requests > 0).then_some((tokens, requests)),
+                window,
+                began,
+            }
+        })
+        .collect()
+}
+
+/// Tokens spent in each limit window.
 pub fn limit_windows(
     harness: Harness,
     env: &Env,
@@ -215,51 +276,28 @@ pub fn limit_windows(
     snapshot: &Snapshot,
 ) -> Map<String, Value> {
     let mut out = header(harness);
-    let windows: Vec<_> = snapshot.windows.iter().map(|w| w.at(now)).collect();
-    let start = |w: &crate::model::Window| -> Option<i64> {
-        (w.state == WindowState::Running)
-            .then(|| Some(w.resets_at? - i64::from(w.window_minutes?) * 60))
-            .flatten()
-    };
-    let since = windows.iter().filter_map(start).min().unwrap_or(now);
-    let found = scan(harness, env, since, now);
-    let scopes: Vec<&str> = windows
-        .iter()
-        .map(|w| w.scope.as_str())
-        .filter(|s| *s != "all")
-        .collect();
-    let rows: Vec<Value> = windows
-        .iter()
-        .map(|window| {
+    let rows: Vec<Value> = spent(harness, env, now, snapshot)
+        .into_iter()
+        .map(|spent| {
             let mut row = Map::new();
-            row.insert("window".to_owned(), json!(window.id));
-            row.insert("label".to_owned(), json!(window.label));
+            row.insert("window".to_owned(), json!(spent.window.id));
+            row.insert("label".to_owned(), json!(spent.window.label));
             row.insert(
                 "used_percent".to_owned(),
-                crate::tools::percent(window.used_percent),
+                crate::tools::percent(spent.window.used_percent),
             );
-            let Some(begin) = start(window) else {
-                row.insert("state".to_owned(), json!(window.state.name()));
+            let Some(began) = spent.began else {
+                row.insert("state".to_owned(), json!(spent.window.state.name()));
                 return Value::Object(row);
             };
-            row.insert(
-                "started".to_owned(),
-                json!(format!("{} ago", time::duration(now - begin))),
-            );
-            let in_scope = |e: &&Event| {
-                e.at >= begin
-                    && (window.scope == "all"
-                        || best_scope(&e.model, &scopes) == Some(window.scope.as_str()))
+            row.insert("started".to_owned(), ago(now, began));
+            match spent.tokens {
+                Some((tokens, requests)) => row.insert(
+                    "tokens".to_owned(),
+                    tokens_json(harness, &tokens, requests).into(),
+                ),
+                None => row.insert("note".to_owned(), json!(NO_MODEL)),
             };
-            let events: Vec<&Event> = found.events.iter().filter(in_scope).collect();
-            if window.scope != "all" && events.is_empty() {
-                row.insert(
-                    "note".to_owned(),
-                    json!("No model in the logs matched this limit's scope."),
-                );
-            } else {
-                row.insert("tokens".to_owned(), totals(harness, events.into_iter()));
-            }
             Value::Object(row)
         })
         .collect();
@@ -269,6 +307,100 @@ pub fn limit_windows(
         json!("Tokens are from this machine's logs only. The provider's percent also counts other devices and the web."),
     );
     out
+}
+
+/// One harness's row in `token_usage`, for every `by` but `window`, which
+/// needs a reading of the limits.
+pub fn usage(harness: Harness, env: &Env, now: i64, period: Period, by: Option<By>) -> Answer {
+    if by == Some(By::Session) {
+        return session_usage(harness, env, now);
+    }
+    let Some(found) = scan_period(harness, env, now, period) else {
+        return unavailable(harness, env);
+    };
+    let mut out = header(harness);
+    let (tokens, requests) = sum(&found.events);
+    if by == Some(By::Project) {
+        out.insert("total".to_owned(), json!(tokens.total()));
+        let rows = rows(projects(&found.events, env), "project", harness, channels);
+        out.insert("projects".to_owned(), rows);
+        if harness == Harness::Antigravity {
+            out.insert("note".to_owned(), json!(NO_PROJECTS));
+        }
+    } else if by == Some(By::Model) {
+        out.insert("total".to_owned(), json!(tokens.total()));
+        let rows = rows(models(&found.events), "model", harness, channels);
+        out.insert("models".to_owned(), rows);
+    } else {
+        out.insert(
+            "tokens".to_owned(),
+            channels(harness, &tokens, requests).into(),
+        );
+    }
+    unread(&mut out, &found);
+    (Value::Object(out), false)
+}
+
+fn session_usage(harness: Harness, env: &Env, now: i64) -> Answer {
+    let found = match find_session(harness, env) {
+        Ok(found) => found,
+        Err(message) => return no_session(harness, message),
+    };
+    let mut out = header(harness);
+    match found {
+        Session::Total(total) => {
+            out.insert("matched_by".to_owned(), json!(DROID_MATCH));
+            out.insert("updated".to_owned(), ago(now, total.updated));
+            let mut tokens = channels(harness, &total.tokens, 0);
+            tokens.remove("requests");
+            put(&mut out, "total", tokens.remove("total").into());
+            out.insert("tokens".to_owned(), tokens.into());
+            put(&mut out, "selected_model", json!(total.model));
+            out.insert("note".to_owned(), json!(DROID_TOTAL));
+        }
+        Session::Events { events, matched_by } => {
+            out.insert("matched_by".to_owned(), json!(matched_by));
+            if let Some(first) = events.iter().map(|e| e.at).min() {
+                out.insert("started".to_owned(), ago(now, first));
+            }
+            out.insert("total".to_owned(), json!(sum(&events).0.total()));
+            let rows = rows(models(&events), "model", harness, channels);
+            out.insert("models".to_owned(), rows);
+            if harness == Harness::ClaudeCode {
+                out.insert("note".to_owned(), json!(RESUMED));
+            }
+        }
+    }
+    (Value::Object(out), false)
+}
+
+/// The windows of `token_usage` by limit window.
+pub fn window_usage(harness: Harness, env: &Env, now: i64, snapshot: &Snapshot) -> Value {
+    spent(harness, env, now, snapshot)
+        .into_iter()
+        .map(|spent| {
+            let mut row = Map::new();
+            row.insert("window".to_owned(), json!(spent.window.id));
+            let Some(began) = spent.began else {
+                row.insert("state".to_owned(), json!(spent.window.state.name()));
+                return Value::Object(row);
+            };
+            row.insert(
+                "used_percent".to_owned(),
+                crate::tools::percent(spent.window.used_percent),
+            );
+            row.insert("started".to_owned(), ago(now, began));
+            match spent.tokens {
+                Some((tokens, requests)) => row.insert(
+                    "tokens".to_owned(),
+                    channels(harness, &tokens, requests).into(),
+                ),
+                None => row.insert("note".to_owned(), json!(NO_MODEL)),
+            };
+            Value::Object(row)
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// The most specific scope among `scopes` whose words appear in `model`.
@@ -304,12 +436,11 @@ pub fn sources(harness: Harness, env: &Env, now: i64) -> Answer {
         _ => out.insert("folders".to_owned(), json!(folders)),
     };
     out.insert("files".to_owned(), json!(listing.files.len()));
-    let ago = |at: i64| json!(format!("{} ago", time::duration(now - at)));
     if let Some(newest) = listing.files.iter().map(|f| f.mtime).max() {
-        out.insert("newest_file".to_owned(), ago(newest));
+        out.insert("newest_file".to_owned(), ago(now, newest));
     }
     if let Some(oldest) = listing.files.iter().map(|f| f.mtime).min() {
-        out.insert("oldest_file".to_owned(), ago(oldest));
+        out.insert("oldest_file".to_owned(), ago(now, oldest));
     }
     if listing.unsupported > 0 {
         out.insert("unsupported_files".to_owned(), json!(listing.unsupported));
@@ -330,6 +461,14 @@ fn coverage(harness: Harness) -> Option<&'static str> {
     }
 }
 
+/// The events of a period, or `None` when there are no logs to scan.
+fn scan_period(harness: Harness, env: &Env, now: i64, period: Period) -> Option<Scan> {
+    roots(harness, env)
+        .iter()
+        .any(|root| root.is_dir())
+        .then(|| scan(harness, env, now - period.seconds(), now))
+}
+
 /// Runs a period scan and fills in the common fields, or says why there's
 /// nothing to scan.
 fn with_scan(
@@ -339,10 +478,9 @@ fn with_scan(
     period: Period,
     fill: impl FnOnce(&mut Map<String, Value>, &Scan),
 ) -> Answer {
-    if !roots(harness, env).iter().any(|root| root.is_dir()) {
+    let Some(found) = scan_period(harness, env, now, period) else {
         return unavailable(harness, env);
-    }
-    let found = scan(harness, env, now - period.seconds(), now);
+    };
     let mut out = header(harness);
     out.insert("period".to_owned(), json!(period.name()));
     fill(&mut out, &found);
@@ -354,13 +492,18 @@ fn with_scan(
             found.bytes as f64 / (1 << 20) as f64
         )),
     );
+    unread(&mut out, &found);
+    (Value::Object(out), false)
+}
+
+/// Says how much of the logs couldn't be read, if any.
+fn unread(out: &mut Map<String, Value>, found: &Scan) {
     if found.skipped_lines > 0 || found.unreadable > 0 {
         out.insert(
             "unread".to_owned(),
             json!({ "lines": found.skipped_lines, "files": found.unreadable }),
         );
     }
-    (Value::Object(out), false)
 }
 
 /// The folders a harness's logs may live in, whether or not they exist.
@@ -420,19 +563,29 @@ fn label(harness: Harness) -> &'static str {
     }
 }
 
-/// Totals of `events`, with the channels a harness doesn't record left
-/// out.
-fn totals<'a>(harness: Harness, events: impl Iterator<Item = &'a Event>) -> Value {
+fn ago(now: i64, at: i64) -> Value {
+    json!(format!("{} ago", time::duration(now - at)))
+}
+
+/// The tokens of `events`, and how many there are.
+fn sum<'a>(events: impl IntoIterator<Item = &'a Event>) -> (Tokens, usize) {
     let mut sum = Tokens::default();
     let mut requests = 0;
     for event in events {
         sum.add(&event.tokens);
         requests += 1;
     }
-    Value::Object(tokens_json(harness, &sum, requests))
+    (sum, requests)
 }
 
-fn tokens_json(harness: Harness, t: &Tokens, requests: usize) -> Map<String, Value> {
+fn totals(harness: Harness, events: &[Event]) -> Value {
+    let (tokens, requests) = sum(events);
+    tokens_json(harness, &tokens, requests).into()
+}
+
+/// Each channel's tokens, with the channels a harness doesn't record left
+/// out.
+fn channels(harness: Harness, t: &Tokens, requests: usize) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("total".to_owned(), json!(t.total()));
     out.insert("input".to_owned(), json!(t.input));
@@ -445,6 +598,12 @@ fn tokens_json(harness: Harness, t: &Tokens, requests: usize) -> Map<String, Val
         out.insert("reasoning".to_owned(), json!(reasoning));
     }
     out.insert("requests".to_owned(), json!(requests));
+    out
+}
+
+/// `channels`, with the share of input read from the cache.
+fn tokens_json(harness: Harness, t: &Tokens, requests: usize) -> Map<String, Value> {
+    let mut out = channels(harness, t, requests);
     let input = t.input + t.cache_read + t.cache_write;
     if input > 0 {
         let share = t.cache_read as f64 * 100.0 / input as f64;
@@ -456,46 +615,66 @@ fn tokens_json(harness: Harness, t: &Tokens, requests: usize) -> Map<String, Val
     out
 }
 
-fn from_json(row: &Value) -> Tokens {
-    let n = |key: &str| row[key].as_u64().unwrap_or(0);
-    Tokens {
-        input: n("input"),
-        cache_read: n("cache_read"),
-        cache_write: n("cache_write"),
-        output: n("output"),
-        reasoning: row["reasoning"].as_u64(),
-    }
-}
+/// A model or project, its tokens, and its requests.
+type Group = (String, Tokens, usize);
 
 /// Totals per group, largest first.
-fn grouped(
-    harness: Harness,
-    events: &[Event],
-    group: impl Fn(&Event) -> String,
-    name: &str,
-) -> Vec<Value> {
+fn grouped(events: &[Event], group: impl Fn(&Event) -> String) -> Vec<Group> {
     let mut groups: HashMap<String, (Tokens, usize)> = HashMap::new();
     for event in events {
         let entry = groups.entry(group(event)).or_default();
         entry.0.add(&event.tokens);
         entry.1 += 1;
     }
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by(|a, b| {
-        b.1.0
-            .total()
-            .cmp(&a.1.0.total())
-            .then_with(|| a.0.cmp(&b.0))
+    let mut groups: Vec<Group> = groups
+        .into_iter()
+        .map(|(name, (tokens, requests))| (name, tokens, requests))
+        .collect();
+    groups.sort_by(|a, b| b.1.total().cmp(&a.1.total()).then_with(|| a.0.cmp(&b.0)));
+    groups
+}
+
+fn models(events: &[Event]) -> Vec<Group> {
+    grouped(events, |e| e.model.clone())
+}
+
+/// The projects with the most tokens, and the rest as one group.
+fn projects(events: &[Event], env: &Env) -> Vec<Group> {
+    let mut groups = grouped(events, |e| {
+        e.project
+            .as_deref()
+            .map_or("unknown".to_owned(), |p| project_name(p, env))
     });
+    if groups.len() > TOP_PROJECTS {
+        let rest = groups.split_off(TOP_PROJECTS);
+        let mut other = Tokens::default();
+        let mut requests = 0;
+        for (_, tokens, count) in &rest {
+            other.add(tokens);
+            requests += count;
+        }
+        groups.push((format!("{} others", rest.len()), other, requests));
+    }
+    groups
+}
+
+/// One row per group: its name under `key`, and its tokens as `fields`
+/// gives them.
+fn rows(
+    groups: Vec<Group>,
+    key: &str,
+    harness: Harness,
+    fields: fn(Harness, &Tokens, usize) -> Map<String, Value>,
+) -> Value {
     groups
         .into_iter()
-        .map(|(key, (tokens, requests))| {
-            let mut row = Map::new();
-            row.insert(name.to_owned(), json!(key));
-            row.extend(tokens_json(harness, &tokens, requests));
+        .map(|(name, tokens, requests)| {
+            let mut row = fields(harness, &tokens, requests);
+            row.insert(key.to_owned(), json!(name));
             Value::Object(row)
         })
-        .collect()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 fn put(map: &mut Map<String, Value>, key: &str, value: Value) {

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Map, Value, json};
 
-use crate::tools::{self, Tools};
+use crate::tools::{Tools, served};
 
 /// The version without a handshake.
 pub const MODERN: &str = "2026-07-28";
@@ -34,10 +34,6 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const UNSUPPORTED_VERSION: i64 = -32022;
-
-const INSTRUCTIONS: &str = "Subscription usage limits, pacing, reset times, and token \
-usage from local logs for Claude Code, Codex, Droid, and Antigravity. Each tool takes \
-an optional harness; the default is the agent calling the tool.";
 
 pub struct Server<W> {
     out: Mutex<W>,
@@ -155,7 +151,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let reply = match method {
             "ping" => Ok(json!({})),
             "server/discover" => Ok(discover()),
-            "tools/list" => Ok(with_cache_hints(tools::list())),
+            "tools/list" => Ok(with_cache_hints(served::list())),
             "tools/call" => return self.call(id, era, params),
             _ => Err((METHOD_NOT_FOUND, format!("Method not found: {method}"))),
         };
@@ -182,7 +178,7 @@ impl<W: Write + Send + 'static> Server<W> {
             "protocolVersion": version,
             "capabilities": { "tools": {} },
             "serverInfo": server_info(),
-            "instructions": INSTRUCTIONS,
+            "instructions": served::INSTRUCTIONS,
         });
         self.send(&success(id, Era::Legacy, result));
     }
@@ -230,7 +226,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let Some(name) = params["name"].as_str() else {
             return self.send(&error(&id, INVALID_PARAMS, "Missing tool name", None));
         };
-        if !tools::exists(name) {
+        if !served::exists(name) {
             let message = format!("Unknown tool: {name}");
             return self.send(&error(&id, INVALID_PARAMS, &message, None));
         }
@@ -249,7 +245,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 let (id, key) = (thread_id, thread_key);
                 let arguments = params.get("arguments").unwrap_or(&Value::Null);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    server.tools.call(&name, arguments, client.as_deref())
+                    server.tools.serve(&name, arguments, client.as_deref())
                 }));
                 let reply = match outcome {
                     Ok(result) => success(&id, era, result),
@@ -301,7 +297,7 @@ fn discover() -> Value {
     with_cache_hints(json!({
         "supportedVersions": SUPPORTED,
         "capabilities": { "tools": {} },
-        "instructions": INSTRUCTIONS,
+        "instructions": served::INSTRUCTIONS,
         "_meta": { META_SERVER: server_info() },
     }))
 }
@@ -405,7 +401,7 @@ mod tests {
             assert_eq!(result["ttlMs"], TTL_MS);
             assert_eq!(result["cacheScope"], "public");
         }
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -444,7 +440,7 @@ mod tests {
         ]);
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[1]["id"], "two");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
         assert_eq!(replies[1]["result"].get("resultType"), None);
     }
 

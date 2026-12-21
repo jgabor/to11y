@@ -136,6 +136,9 @@ pub struct Scope {
     pub blocked: bool,
     /// When the last exhausted window that blocks it resets, if known.
     pub blocked_until: Option<i64>,
+    /// The index in the assessed windows of the exhausted one that ends the
+    /// block: the last to reset, or the first whose reset isn't known.
+    pub blocked_by: Option<usize>,
     /// The index in the assessed windows of the one with the least
     /// headroom, counting windows of scope `all`, which limit every scope.
     pub tightest: Option<usize>,
@@ -165,19 +168,20 @@ pub fn assess(windows: &[Window], now: i64) -> (Vec<Assessed>, Vec<Scope>) {
     let mut scopes: Vec<Scope> = names
         .iter()
         .map(|name| {
-            let exhausted: Vec<&Assessed> = assessed
+            // Of equals `max_by_key` takes the last, so this goes backwards
+            // to take the first.
+            let blocked_by = assessed
                 .iter()
-                .filter(|item| applies(name, item) && item.pace.verdict == Verdict::Exhausted)
-                .collect();
-            let blocked_until = exhausted
-                .iter()
-                .map(|item| item.window.resets_at)
-                .collect::<Option<Vec<i64>>>()
-                .and_then(|resets| resets.into_iter().max());
+                .enumerate()
+                .rev()
+                .filter(|(_, item)| applies(name, item) && item.pace.verdict == Verdict::Exhausted)
+                .max_by_key(|(_, item)| item.window.resets_at.unwrap_or(i64::MAX))
+                .map(|(index, _)| index);
             Scope {
                 name: (*name).to_owned(),
-                blocked: !exhausted.is_empty(),
-                blocked_until,
+                blocked: blocked_by.is_some(),
+                blocked_until: blocked_by.and_then(|index| assessed[index].window.resets_at),
+                blocked_by,
                 tightest: None,
             }
         })
@@ -369,6 +373,24 @@ mod tests {
         ];
         let (_, scopes) = assess(&windows, NOW);
         assert_eq!(scopes[0].blocked_until, Some(NOW + 3 * 24 * HOUR));
+        assert_eq!(scopes[0].blocked_by, Some(1));
+    }
+
+    #[test]
+    fn a_block_waits_for_the_window_whose_reset_is_unknown() {
+        let unknown = |used| Window {
+            resets_at: None,
+            ..window("standard", used, 0, WEEK_MINUTES)
+        };
+        let five_hours = window("standard", 100.0, 2 * HOUR, 300);
+        let (_, scopes) = assess(&[five_hours.clone(), unknown(100.0)], NOW);
+        assert!(scopes[0].blocked);
+        assert_eq!(scopes[0].blocked_until, None);
+        assert_eq!(scopes[0].blocked_by, Some(1));
+        // One with quota left ends no block.
+        let (_, scopes) = assess(&[five_hours, unknown(50.0)], NOW);
+        assert_eq!(scopes[0].blocked_until, Some(NOW + 2 * HOUR));
+        assert_eq!(scopes[0].blocked_by, Some(0));
     }
 
     #[test]

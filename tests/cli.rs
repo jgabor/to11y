@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::io::Write;
 use std::process::{Output, Stdio};
 
 use common::Sandbox;
@@ -352,37 +351,22 @@ fn token_tools_read_the_logs() {
 }
 
 #[test]
-fn the_tool_list_matches_tools_list_over_mcp() {
-    let sandbox = Sandbox::new("cli-tools");
+fn the_tool_list_names_seventeen_commands_that_all_run() {
+    let sandbox = Sandbox::new("cli-tools").with_logs("planted-session-claude");
     let listed = json_line(&run(&sandbox, &["tools"]));
-    let mut child = sandbox
-        .std_command()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let messages = [
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-11-25", "capabilities": {},
-            "clientInfo": {"name": "test", "version": "1"}}}),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-    ];
-    let mut stdin = child.stdin.take().unwrap();
-    for message in messages {
-        writeln!(stdin, "{message}").unwrap();
+    let listed = listed["tools"].as_array().unwrap();
+    assert_eq!(listed.len(), 17);
+    for tool in listed {
+        let name = tool["name"].as_str().unwrap();
+        let harness = tool["inputSchema"]["properties"].get("harness").is_some();
+        let options: &[&str] = if harness {
+            &["--harness", "claude-code"]
+        } else {
+            &[]
+        };
+        let out = run(&sandbox, &[&[name], options].concat());
+        assert_eq!(out.status.code(), Some(0), "{name}");
     }
-    drop(stdin);
-    let out = child.wait_with_output().unwrap();
-    let served = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|message| message["id"] == 2)
-        .unwrap();
-    assert_eq!(listed["tools"], served["result"]["tools"]);
-    assert_eq!(listed["tools"].as_array().unwrap().len(), 17);
 }
 
 #[test]

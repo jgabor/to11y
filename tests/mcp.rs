@@ -59,7 +59,7 @@ async fn rmcp_completes_the_legacy_handshake() {
     let info = client.peer_info().unwrap();
     assert_eq!(info.protocol_version, ProtocolVersion::V_2025_11_25);
     assert_eq!(info.server_info.as_ref().unwrap().name, "to11y");
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 17);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 2);
     // No harness argument: the client's name says it is Claude Code.
     let result = client
         .call_tool(call("usage_limits", Value::Null))
@@ -82,9 +82,9 @@ async fn rmcp_discovers_the_2026_lifecycle() {
         client.peer_info().unwrap().protocol_version,
         ProtocolVersion::V_2026_07_28
     );
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 17);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 2);
     let result = client
-        .call_tool(call("subscription_plan", Value::Null))
+        .call_tool(call("usage_limits", Value::Null))
         .await
         .unwrap();
     let out = text(&result);
@@ -108,18 +108,18 @@ async fn rmcp_in_auto_mode_picks_the_2026_lifecycle() {
         ProtocolVersion::V_2026_07_28
     );
     let result = client
-        .call_tool(call("usage_limits_all_harnesses", Value::Null))
+        .call_tool(call("usage_limits", json!({"harness": "all"})))
         .await
         .unwrap();
     assert_eq!(text(&result)["harnesses"].as_array().unwrap().len(), 4);
     // An unknown client and no argument: the tool asks for a harness.
     let result = client
-        .call_tool(call("usage_pace", Value::Null))
+        .call_tool(call("token_usage", Value::Null))
         .await
         .unwrap();
     assert_eq!(result.is_error, Some(true));
     let result = client
-        .call_tool(call("usage_pace", json!({"harness": "droid"})))
+        .call_tool(call("usage_limits", json!({"harness": "droid"})))
         .await
         .unwrap();
     assert_eq!(text(&result)["harness"], "droid");
@@ -131,19 +131,22 @@ async fn token_tools_read_the_logs_of_the_calling_session() {
     let sandbox = Sandbox::new("tokens").with_logs("planted-session-claude");
     let client = connect(&sandbox, "claude-code", ClientLifecycleMode::Initialize).await;
     let result = client
-        .call_tool(call("token_usage_session", Value::Null))
+        .call_tool(call("token_usage", json!({"by": "session"})))
         .await
         .unwrap();
     let out = text(&result);
     assert_eq!(out["harness"], "claude-code");
-    assert_eq!(out["tokens"]["requests"], 4);
+    assert_eq!(out["total"], 256_964);
     let result = client
-        .call_tool(call("token_usage_recent", json!({"period": "1y"})))
+        .call_tool(call("token_usage", json!({"period": "1y"})))
         .await
         .unwrap();
     assert_eq!(result.is_error, Some(true));
     let result = client
-        .call_tool(call("token_usage_all_harnesses", json!({"period": "7d"})))
+        .call_tool(call(
+            "token_usage",
+            json!({"harness": "all", "by": "model", "period": "7d"}),
+        ))
         .await
         .unwrap();
     assert_eq!(text(&result)["harnesses"].as_array().unwrap().len(), 4);
@@ -166,57 +169,46 @@ async fn a_stale_reading_says_its_blocks_are_unknown_and_why() {
     );
     let sandbox = sandbox.at("2026-11-24T10:31:10Z");
     let client = connect(&sandbox, "droid", ClientLifecycleMode::Initialize).await;
-    let result = client
-        .call_tool(call("rate_limit_status", Value::Null))
-        .await
-        .unwrap();
-    assert_eq!(result.is_error, Some(false));
-    let out = text(&result);
-    assert_eq!(out["harness"], "droid");
-    assert_eq!(out["blocked"], "unknown");
-    assert_eq!(out["scopes"][1], json!({"scope": "core", "blocked": null}));
-    assert_eq!(out["stale"]["reason"], "sign_in_refused");
-    assert_eq!(out["stale"]["resets_passed"], "some");
-    assert_eq!(out["last_known"]["age"], "20h");
-    assert_eq!(out["last_known"]["scopes"][0]["reset_passed"], true);
-    assert_eq!(out["last_known"]["scopes"][1]["blocked"], true);
-    assert_eq!(
-        out["last_known"]["scopes"][1]["depleted_until"],
-        "2026-11-29T01:13:07Z"
-    );
-
-    let result = client
-        .call_tool(call("usage_limits", Value::Null))
-        .await
-        .unwrap();
-    let out = text(&result);
-    assert!(out.get("windows").is_none(), "{out}");
-    assert_eq!(out["stale"]["resets_passed"], "some");
-    assert_eq!(out["last_known"]["windows"][1]["reset_passed"], true);
-    assert_eq!(
-        out["last_known"]["windows"][4]["depleted_until"],
-        "2026-11-29T01:13:07Z"
-    );
-
-    let result = client
-        .call_tool(call("usage_limits_all_harnesses", Value::Null))
-        .await
-        .unwrap();
-    let out = text(&result);
-    let droid = &out["harnesses"][2];
-    assert_eq!(droid["harness"], "droid");
-    assert_eq!(droid["stale"]["reason"], "sign_in_refused");
-    assert_eq!(droid["stale"]["resets_passed"], "some");
-    assert_eq!(
-        droid["scopes"][1],
-        json!({"scope": "core", "blocked": null})
-    );
-    assert_eq!(droid["last_known"]["scopes"][0]["reset_passed"], true);
-    assert_eq!(droid["last_known"]["scopes"][1]["blocked"], true);
-    assert_eq!(
-        droid["last_known"]["scopes"][1]["depleted_until"],
-        "2026-11-29T01:13:07Z"
-    );
+    for harness in ["droid", "all"] {
+        let result = client
+            .call_tool(call("usage_limits", json!({"harness": harness})))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false));
+        let out = text(&result);
+        let droid = if harness == "all" {
+            &out["harnesses"][2]
+        } else {
+            &out
+        };
+        assert_eq!(droid["harness"], "droid");
+        assert_eq!(droid["blocked"], "unknown");
+        assert!(droid.get("windows").is_none(), "{out}");
+        assert_eq!(droid["stale"]["reason"], "sign_in_refused");
+        assert_eq!(droid["stale"]["resets_passed"], "some");
+        assert!(
+            droid["stale"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Sign in to droid again")
+        );
+        // Only `core` was still blocked by the reading 20 hours ago.
+        let last = &droid["last_known"];
+        assert_eq!(last["age"], "20h");
+        assert_eq!(
+            last["blocked"],
+            json!([{"models": "core", "by": "core:weekly",
+                    "until": "2026-11-29T01:13:07Z", "for": "4d 14h from now"}])
+        );
+        let standard = last["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["window"] == "standard:weekly");
+        if let Some(standard) = standard {
+            assert_eq!(standard["reset_passed"], true);
+        }
+    }
     client.cancel().await.unwrap();
 }
 
@@ -299,6 +291,25 @@ impl Raw {
 
 const SECOND: Duration = Duration::from_secs(1);
 
+/// The names that were MCP tools before there were two.
+#[test]
+fn a_command_that_is_no_longer_a_tool_is_unknown() {
+    let sandbox = Sandbox::new("raw-old-names");
+    let mut raw = Raw::start(&sandbox);
+    raw.initialize("2025-11-25");
+    for (id, name) in ["usage_pace", "rate_limit_status", "token_usage_sources"]
+        .iter()
+        .enumerate()
+    {
+        raw.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": {"harness": "codex"}}}));
+        let error = raw.next(5 * SECOND).unwrap()["error"].clone();
+        assert_eq!(error["code"], -32602);
+        assert_eq!(error["message"], format!("Unknown tool: {name}"));
+    }
+    assert!(raw.close(5 * SECOND).success());
+}
+
 #[test]
 fn an_initialize_asking_for_2026_is_answered_with_2025_11_25() {
     let sandbox = Sandbox::new("raw-init");
@@ -306,7 +317,7 @@ fn an_initialize_asking_for_2026_is_answered_with_2025_11_25() {
     let reply = raw.initialize("2026-07-28");
     assert_eq!(reply["result"]["protocolVersion"], "2025-11-25");
     raw.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "usage_reset_times", "arguments": {"harness": "codex"}}}));
+        "params": {"name": "usage_limits", "arguments": {"harness": "codex"}}}));
     let reply = raw.next(5 * SECOND).unwrap();
     assert_eq!(reply["id"], 1);
     assert_eq!(reply["result"]["isError"], false);
@@ -333,7 +344,7 @@ fn modern_requests_are_checked_end_to_end() {
     raw.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
     assert_eq!(raw.next(5 * SECOND).unwrap()["error"]["code"], -32602);
     raw.send(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-        "_meta": meta("2026-07-28"), "name": "rate_limit_status", "arguments": {"harness": "antigravity"}}}));
+        "_meta": meta("2026-07-28"), "name": "usage_limits", "arguments": {"harness": "antigravity"}}}));
     let reply = raw.next(5 * SECOND).unwrap();
     assert_eq!(reply["result"]["resultType"], "complete");
     assert!(raw.close(5 * SECOND).success());
@@ -463,13 +474,7 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
     )
     .await;
     let listed = client.list_all_tools().await.unwrap();
-    assert_eq!(listed.len(), 17);
-    let list_json = serde_json::to_string(&json!({"tools": listed})).unwrap();
-    assert!(
-        list_json.len() < 8_800,
-        "tools/list size {}",
-        list_json.len()
-    );
+    assert_eq!(listed.len(), 2);
 
     // Calling harness is antigravity, active profile is t3-4ffd12.
     let active = text(
@@ -481,6 +486,10 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
     assert_eq!(active["harness"], "antigravity");
     assert_eq!(active["profile"], "t3-4ffd12");
     assert_eq!(active["windows"][0]["used_percent"], 25);
+    // One account's result names the ones it isn't about.
+    let others = active["other_profiles"].as_array().unwrap();
+    assert_eq!(others.len(), 2);
+    assert_eq!(others[0], "default");
 
     // Explicit profile selection for another harness.
     let work = text(
@@ -494,12 +503,13 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
     );
     assert_eq!(work["harness"], "codex");
     assert_eq!(work["profile"], "work");
+    assert_eq!(work["other_profiles"], json!(["default"]));
     assert_eq!(work["windows"][0]["used_percent"], 65);
 
-    // usage_limits_all_harnesses returns one row per profile.
+    // Every agent's limits come with one row per profile.
     let all_limits = text(
         &client
-            .call_tool(call("usage_limits_all_harnesses", Value::Null))
+            .call_tool(call("usage_limits", json!({"harness": "all"})))
             .await
             .unwrap(),
     );
@@ -521,10 +531,13 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
     let claude_row = rows.iter().find(|r| r["harness"] == "claude-code").unwrap();
     assert!(claude_row.get("profile").is_none());
 
-    // token_usage_all_harnesses reports separate totals per profile.
+    // Every agent's tokens come with separate totals per profile.
     let all_tokens = text(
         &client
-            .call_tool(call("token_usage_all_harnesses", json!({"period": "24h"})))
+            .call_tool(call(
+                "token_usage",
+                json!({"harness": "all", "period": "24h"}),
+            ))
             .await
             .unwrap(),
     );
@@ -544,29 +557,25 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
         .collect();
     assert_eq!(t3_tokens, [120, 320]);
 
-    // Sources masks the email-named T3 provider folder and external Codex dir.
+    // Log folders are for the command line only, and masked there.
     let email_profile = agy_rows[2]["profile"].as_str().unwrap().to_owned();
-    let sources = text(
-        &client
-            .call_tool(call(
-                "token_usage_sources",
-                json!({"harness": "antigravity", "profile": email_profile}),
-            ))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(sources["profile"], email_profile);
-    assert_eq!(sources["folder"], "…/antigravity-acp/brain");
-
-    let codex_sources = text(
-        &client
-            .call_tool(call(
-                "token_usage_sources",
-                json!({"harness": "codex", "profile": "work"}),
-            ))
-            .await
-            .unwrap(),
-    );
+    let refused = client
+        .call_tool(call("token_usage_sources", json!({"harness": "codex"})))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    let sources = |harness: &str, profile: &str| -> Value {
+        let out = sandbox
+            .std_command()
+            .args(["token_usage_sources", "--harness", harness])
+            .args(["--profile", profile])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let agy_sources = sources("antigravity", &email_profile);
+    assert_eq!(agy_sources["profile"], email_profile);
+    assert_eq!(agy_sources["folder"], "…/antigravity-acp/brain");
+    let codex_sources = sources("codex", "work");
     assert_eq!(codex_sources["profile"], "work");
     assert_eq!(codex_sources["folder"], "…/sessions");
 
@@ -576,7 +585,7 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
         work.to_string(),
         all_limits.to_string(),
         all_tokens.to_string(),
-        sources.to_string(),
+        agy_sources.to_string(),
         codex_sources.to_string(),
     ];
     for entry in std::fs::read_dir(sandbox.root().join("cache/to11y")).unwrap() {
@@ -600,7 +609,7 @@ async fn multi_profile_tools_work_over_mcp_without_leaking_identifiers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_token_usage_session_rejects_non_active_profiles() {
+async fn a_session_over_mcp_rejects_non_active_profiles() {
     let sandbox = Sandbox::new("mcp-non-active-session").with_logs("planted-session-claude");
     let claude_work = sandbox.root().join("claude-work");
     std::fs::create_dir_all(claude_work.join("projects")).unwrap();
@@ -632,14 +641,17 @@ async fn mcp_token_usage_session_rejects_non_active_profiles() {
 
     let claude_client = connect(&sandbox, "claude-code", ClientLifecycleMode::Initialize).await;
     let active_claude = claude_client
-        .call_tool(call("token_usage_session", Value::Null))
+        .call_tool(call("token_usage", json!({"by": "session"})))
         .await
         .unwrap();
     assert_eq!(active_claude.is_error, Some(false));
     assert_eq!(text(&active_claude)["profile"], "default");
 
     let other_claude = claude_client
-        .call_tool(call("token_usage_session", json!({"profile": "work"})))
+        .call_tool(call(
+            "token_usage",
+            json!({"by": "session", "profile": "work"}),
+        ))
         .await
         .unwrap();
     assert_eq!(other_claude.is_error, Some(true));
@@ -654,7 +666,10 @@ async fn mcp_token_usage_session_rejects_non_active_profiles() {
     )
     .await;
     let other_codex = codex_client
-        .call_tool(call("token_usage_session", json!({"profile": "work"})))
+        .call_tool(call(
+            "token_usage",
+            json!({"by": "session", "profile": "work"}),
+        ))
         .await
         .unwrap();
     assert_eq!(other_codex.is_error, Some(true));
