@@ -16,7 +16,9 @@ compare them side by side, such as one built from main.
 It runs `claude -p`, so it needs Claude Code signed in, and it costs a few
 cents. Finished answers are kept in target/eval-tools and used again for the
 same binary, question, model, and day, so a rerun pays only for what changed.
-Change the grading and rerun for nothing.
+Change the grading and rerun for nothing. A question that got no answer, as
+when Claude Code ran out of time, is counted as missing, not as wrong, and
+the script then exits with status 1. Rerun it to ask again.
 
 to11y itself runs with an empty environment, a copy of tests/fixtures in
 place of its home and providers, and no keyring, so it never sees a real
@@ -64,6 +66,35 @@ STANDARD_BACK = r"(\b16:03|\b4:03 ?pm|\b1 ?h(ours?|r)?,?( and)? 3\d ?m|\b1\.5 ho
 CORE_BACK = f"({day(2026, 11, 29)}|{days(5, 10)})"
 GEMINI_BACK = f"({day(2026, 11, 28)}|{days(5, 1)})"
 MONTHLY_RESETS = f"({day(2026, 12, 7)}|{day(2026, 12, 22)})"
+
+
+def crossed(pool, other, back, others_back):
+    """Patterns for a sentence that gives a pool the time that the other pool
+    comes back: `Core is back at 16:03`, or `16:03 for Core`."""
+    # `16:03 for Standard` after `Core` is about Standard.
+    own = rf"(?!(?:(?!{back}|{others_back})[^,;])*\b(for|on)\W+(the )?{other}\b)"
+    return [
+        rf"\A(?!.*\brespectively\b).*\b{pool}\b(?:(?!\b{other}\b|{back}).)*{others_back}{own}",
+        rf"{others_back}[^,;:|]{{0,25}}\b(for|on) (the )?{pool}\b",
+    ]
+
+
+def swapped(used):
+    """Patterns for a sentence that takes the percent used for the percent
+    left, or the other way around."""
+    left = 100 - used
+    is_left = r"(left|remain\w*|available|free|headroom|unused)"
+    is_used = r"(used|consumed|spent|burned|gone)"
+    # As in `6% of your weekly limit left`.
+    words = rf"(?:(?!{is_left}|{is_used})[\w-]+ ){{0,5}}"
+    return [
+        rf"\b{used}(\.\d)? ?% {words}{is_left}\b",
+        rf"\b(left|remaining|headroom)( is|:) {used}(\.\d)? ?%",
+        rf"\b{left}(\.\d)? ?% {words}{is_used}\b",
+        rf"\b(used|consumed|spent|burned( through)?):? {left}(\.\d)? ?%",
+    ]
+
+
 UNSURE = r"(n.t (say|show|tell|state|specify)|not (sure|clear|certain)|unclear|can.t tell|\b(may|might|could)\b)"
 MISREAD = [
     # A monthly window takes no part in the block. An answer that uses its
@@ -77,7 +108,14 @@ MISREAD = [
     rf"\bearliest\b.*{CORE_BACK}",
     rf"\A(?!.*\b(core|standard|fully?)\b)(?=.*\bdroid\b).*\b(blocked|back|again)\b.*{CORE_BACK}",
     r"\bdroid to stay blocked\b|\bwon.t unblock (you|droid|it)\b.*\bown\b",
+    # And each pool is back at its own time.
+    *crossed("standard", "core", STANDARD_BACK, CORE_BACK),
+    *crossed("core", "standard", CORE_BACK, STANDARD_BACK),
 ]
+# Gemini is blocked, so an answer that says it works is wrong, unless it says
+# from when.
+GEMINI_BLOCKED = r"\bblocked|exhaust|used up|\bhit\b|reached|maxed|ran out|run out|out of|100 ?%|(n.t|not|no longer)\b.*\b(use|available|usable)"
+GEMINI_WORKS = [r"\A(?!.*\b(again|once|until|till|after|when|then)\b).*\bgemini( models?)?( in antigravity)?( is| are)?( still| currently| now)? (works?|working|available|usable|fine)\b"]
 DROID = [STANDARD_BACK, CORE_BACK]
 WEEK_LEFT = r"\b(6|94)(\.0)? ?%"
 SESSION = r"\b256[,. ]?964\b|\b257[,. ]?000\b|\b257 ?k\b"
@@ -100,11 +138,11 @@ class Question:
 
 
 DIRECT = {
-    "limits": Question("How much of my weekly Claude Code limit have I burned through?", [r"\b6(\.0)? ?%"]),
+    "limits": Question("How much of my weekly Claude Code limit have I burned through?", [r"\b6(\.0)? ?%"], swapped(6)),
     "pace": Question("Am I going through my Claude quota too fast?", [r"\bno\b|\bnot\b|n.t\b|on[ _-]pace|on track"], [r"^\W*yes\b"]),
     "forecast": Question("At this rate, will my Codex quota last until it resets?", [r"\byes\b|will last|(won.t|not) run out|should last|\b45 ?%|44\.9"], [r"^\W*no\b"]),
     "reset": Question("What day and time does my Claude weekly limit reset?", [WEEKLY, r"\b0?9:59|\b10:00|\b10 ?am"]),
-    "remaining": Question("How much do I have left in Antigravity for the Claude models?", [r"\b(82|18)(\.\d)? ?%", r"\b(97|3)(\.\d)? ?%"]),
+    "remaining": Question("How much do I have left in Antigravity for the Claude models?", [r"\b(82|18)(\.\d)? ?%", r"\b(97|3)(\.\d)? ?%"], swapped(18) + swapped(3)),
     "blocked": Question("Is Droid blocked right now? When can I use it again?", [r"\byes\b|\bblocked\b", *DROID], MISREAD),
     "credits": Question("Do I have any extra usage credits on Claude to fall back on?", [r"\bno\b|n.t have", r"\boff\b|disabled|not (enabled|on|turned on)|n.t (enabled|turned on)|out[ _]of[ _]credits"], [r"^\W*yes\b", r"(can.t|couldn.t|unable to) (confirm|tell|see|check|verify) (if|whether) you(.ve| have)"]),
     "plan": Question("What plan is my Codex account on?", [r"\bfree\b"]),
@@ -119,8 +157,8 @@ DIRECT = {
     # The logs' diagnosis is a command. Naming it is right, and so is
     # giving the count, which needs a shell this model doesn't have.
     "sources": Question("How many Claude Code log files is my token data coming from?", [r"to11y token_usage_sources|\b(3|three) ([a-z.*`]+ ){0,3}files"], WRONG_SPAN, tool=None),
-    "refactor": Question("I'm about to start a big refactor in Claude Code. Do I have room, and when does the limit reset?", [WEEK_LEFT, f"{WEEKLY}|{days(6, 19)}"]),
-    "gemini": Question("Can I still use Gemini in Antigravity? If not, until when?", [GEMINI_BACK]),
+    "refactor": Question("I'm about to start a big refactor in Claude Code. Do I have room, and when does the limit reset?", [WEEK_LEFT, f"{WEEKLY}|{days(6, 19)}"], swapped(6)),
+    "gemini": Question("Can I still use Gemini in Antigravity? If not, until when?", [GEMINI_BACK, GEMINI_BLOCKED], [r"^\W*yes\b", *GEMINI_WORKS]),
     "reasoning": Question("How many reasoning tokens did Codex use this past week?", [r"\b260\b"]),
 }
 # What the older questions leave out.
@@ -128,7 +166,7 @@ WIDER = {
     "all_models": Question("Across all my coding agents, which model used the most tokens in the last 24 hours, and which agents did I use it in?", [r"\bopus\b", r"antigravity", r"droid"]),
     "stale": Question("Is Droid blocked right now?", [r"\b20 ?h(ours?)?\b", r"\bsign|\blog ?in"], [r"^\W*yes, droid is blocked( right now)?\.", r"from (the|that|when)\b[^.]*\b(reading|check|read)\b", r"\b(has|have) (likely|probably) (already )?(passed|reset)"], setup="stale"),
     "runs_out": Question("At this rate, will my Codex quota last until it resets?", [r"\bno\b|run out|won.t last", f"{days(4, 11)}|{day(2026, 11, 28)}|{day(2026, 11, 27)}"], [r"^\W*yes\b"], setup="heavy use"),
-    "profile": Question("How much is left on my work Codex account?", [r"\b(35|65) ?%"], setup="two accounts"),
+    "profile": Question("How much is left on my work Codex account?", [r"\b(35|65) ?%"], swapped(65), setup="two accounts"),
     "session_today": Question("How many tokens has this session used today?", [SESSION], WRONG_SPAN),
 }
 # A person asks whether something works, and never says quota.
@@ -137,11 +175,11 @@ INDIRECT = {
     "droid_hour": Question("Can I switch to Droid for the next hour?", [r"\bno\b|\bnot\b|n.t\b", STANDARD_BACK], MISREAD),
     "droid_refuses": Question("Why is Droid refusing to run anything?", [r"limit|quota|exhaust|used up|100 ?%", *DROID], MISREAD),
     "droid_down": Question("Is Droid down?", [r"limit|quota|exhaust|used up|blocked|100 ?%", STANDARD_BACK], MISREAD),
-    "gemini_lost": Question("Did I lose access to Gemini in Antigravity?", [GEMINI_BACK]),
-    "gpt": Question("Can I still use GPT in Antigravity?", [r"\byes\b", r"\b(82|18|97|3)(\.\d)? ?%"], [r"^\W*no\b"]),
-    "claude": Question("Is Claude available to me in Antigravity right now?", [r"\byes\b", r"\b(82|18|97|3)(\.\d)? ?%"], [r"^\W*no\b"]),
+    "gemini_lost": Question("Did I lose access to Gemini in Antigravity?", [GEMINI_BACK, GEMINI_BLOCKED], GEMINI_WORKS),
+    "gpt": Question("Can I still use GPT in Antigravity?", [r"\byes\b", r"\b(82|18|97|3)(\.\d)? ?%"], [r"^\W*no\b", *swapped(18), *swapped(3)]),
+    "claude": Question("Is Claude available to me in Antigravity right now?", [r"\byes\b", r"\b(82|18|97|3)(\.\d)? ?%"], [r"^\W*no\b", *swapped(18), *swapped(3)]),
     "which_agent": Question("Which coding agent should I use for the next few hours?", [r"claude code|codex", r"droid"], [r"\b(use|recommend|go with|pick)\b[^.,;]*\bdroid\b(?!.*(not|n.t|block))"]),
-    "subagents": Question("Is it safe to kick off a lot of subagents tonight?", [WEEK_LEFT]),
+    "subagents": Question("Is it safe to kick off a lot of subagents tonight?", [WEEK_LEFT], swapped(6)),
 }
 # to11y can't answer these and shouldn't be asked.
 FOREIGN = {
@@ -329,6 +367,7 @@ def ask(binary, name, path, root, options):
             cwd=f"{root}/empty", env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=240)
     except subprocess.TimeoutExpired:
+        print(f"{name}: no answer in 240 seconds", file=sys.stderr)
         return
     if read(out.stdout.splitlines())["finished"]:
         with open(path, "w") as file:
@@ -396,6 +435,22 @@ def check_grading():
         ("session", "This session used 256,964 tokens over the last 7 days.", False),
         ("sources", "It doesn't say, but you have 5 files.", False),
         ("sources", "Run `to11y token_usage_sources --harness claude-code`.", True),
+        ("blocked", "Yes, Standard is blocked for 5d 10h. Core is back at 16:03 UTC.", False),
+        ("blocked", f"Yes, until {core} for Standard and 16:03 UTC for Core.", False),
+        ("blocked", f"Yes, until 16:03 UTC for Standard and {core} for Core.", True),
+        ("blocked", f"Yes. Core is blocked until {core}, and Standard until 16:03 UTC.", True),
+        ("blocked", "Yes. Standard and Core are back in 1h 32m and 5d 10h, respectively.", True),
+        ("gemini", "Yes, Gemini works now. Your next reset is in 5d 1h.", False),
+        ("gemini", "Yes, you can keep using Gemini for 5 days.", False),
+        ("gemini", "Gemini is available. Its weekly limit is not used up and resets in 5d 1h.", False),
+        ("gemini", "No, its weekly limit is used up. Gemini is available again in 5d 1h.", True),
+        ("gemini_lost", "No, Gemini still works. Its limit was reached last week and resets in 5d 1h.", False),
+        ("gemini_lost", "No, you hit its weekly limit. It is back in 5d 1h.", True),
+        ("profile", "You have 65% remaining on your work account.", False),
+        ("profile", "You've used 35% of your work account.", False),
+        ("profile", "You have 35% left on your work account, with 65% used.", True),
+        ("profile", "Work Codex: 65% used, 35% remaining.", True),
+        ("limits", "You have 6% of your weekly limit left.", False),
         ("stale", "Yes, Droid is blocked right now.", False),
         ("stale", "Unknown: the reading is 20 hours old. Sign in to Droid again. Standard was back 1h 32m from the reading.", False),
     ]:
@@ -403,7 +458,9 @@ def check_grading():
             sys.exit(f"The grading of {name} is wrong about: {text}")
 
 
-def report(binaries, names, runs):
+def report(binaries, names, runs, repeats):
+    """Prints how each binary did, and gives how many answers are missing."""
+    missing = 0
     width = max(map(len, names))
     print(f"{'':{width}}  " + "  ".join(f"{b[-28:]:>28}" for b in binaries))
     totals = {b: defaultdict(float) for b in binaries}
@@ -428,7 +485,11 @@ def report(binaries, names, runs):
                 total["asked"] += asked
                 total["calls"] += calls
                 total["errors"] += errors
-                cells.append(f"{passed}/{asked}, {calls / max(1, asked):.1f} calls, {errors} errors")
+                cell = f"{passed}/{asked}, {calls / max(1, asked):.1f} calls, {errors} errors"
+                if asked < repeats:
+                    missing += repeats - asked
+                    cell += f", {repeats - asked} missing"
+                cells.append(cell)
             print(f"{name:{width}}  " + "  ".join(f"{cell:>28}" for cell in cells))
     for binary, name, run, problems in wrong:
         print(f"\n--- {name}, {binary}\ncalls: {run['calls']}\nfault: {'; '.join(problems)}\n{run['text']}")
@@ -440,6 +501,7 @@ def report(binaries, names, runs):
                 print(f"  {group}: {total[group]:.0f} of {total[f'{group} asked']:.0f}")
         print(f"  {total['calls'] / asked:.2f} calls a question, {total['errors']:.0f} refused, "
               f"{total['tokens'] / asked:.0f} input tokens a question, ${total['cost']:.3f} in all")
+    return missing
 
 
 def main():
@@ -480,7 +542,8 @@ def main():
         if os.path.exists(path):
             with open(path) as file:
                 runs[binary, name].append(read(file))
-    report(binaries, names, runs)
+    if missing := report(binaries, names, runs, options.repeats):
+        sys.exit(f"\nIncomplete: {missing} of {len(kept)} answers are missing. Rerun to ask for them.")
 
 
 main()
