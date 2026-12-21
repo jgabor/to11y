@@ -65,9 +65,12 @@ In `usage_limits`:
 In `token_usage`, a session and a limit window have their own span. A
 `period` sent with them changes nothing, and `period` in the result says so.
 With `all`, `session` gives the session of each agent, and `note` says which
-row is the one asking. Droid and Antigravity don't tell to11y their session,
-so it takes their latest. Droid keeps one total for a session, so there
-`tokens` isn't split by model, and `selected_model` is only the one selected.
+row is the one asking. Codex names its session in each call, and one with no
+log, as with `--ephemeral`, is `no_session`. Droid and Antigravity don't tell
+to11y their session, so it takes their latest. It guesses for a Codex from
+before 0.123 too, and `matched_by` says so. Droid keeps one total for a
+session, so there `tokens` isn't split by model, and `selected_model` is only
+the one selected.
 
 ## Command line
 

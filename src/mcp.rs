@@ -245,7 +245,10 @@ impl<W: Write + Send + 'static> Server<W> {
                 let (id, key) = (thread_id, thread_key);
                 let arguments = params.get("arguments").unwrap_or(&Value::Null);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    server.tools.serve(&name, arguments, client.as_deref())
+                    let meta = &params["_meta"];
+                    server
+                        .tools
+                        .serve(&name, arguments, client.as_deref(), meta)
                 }));
                 let reply = match outcome {
                     Ok(result) => success(&id, era, result),

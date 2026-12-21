@@ -14,8 +14,8 @@ use crate::model::{Harness, Origin, Snapshot, Unavailable};
 use crate::pace::{self, Assessed, Scope, Verdict};
 use crate::profiles::{self, Profile};
 use crate::time;
-use crate::tokens::Period;
 use crate::tokens::report::{self, Answer, By};
+use crate::tokens::{Period, codex};
 
 const LIMITS: &str = "usage_limits";
 const TOKENS: &str = "token_usage";
@@ -74,11 +74,17 @@ enum Who {
 
 impl Tools {
     /// A `tools/call` result. `client` is the calling harness's MCP client
-    /// name, if known.
-    pub fn serve(&self, name: &str, arguments: &Value, client: Option<&str>) -> Value {
+    /// name, if known, and `meta` the request's `_meta`.
+    pub fn serve(
+        &self,
+        name: &str,
+        arguments: &Value,
+        client: Option<&str>,
+        meta: &Value,
+    ) -> Value {
         let answer = match name {
             LIMITS => self.served_limits(arguments, client),
-            TOKENS => self.served_tokens(arguments, client),
+            TOKENS => self.served_tokens(arguments, client, meta),
             _ => Err(format!("Unknown tool: {name}")),
         };
         match answer {
@@ -113,7 +119,12 @@ impl Tools {
         Ok(gather(rows, all, shared))
     }
 
-    fn served_tokens(&self, arguments: &Value, client: Option<&str>) -> Result<Answer, String> {
+    fn served_tokens(
+        &self,
+        arguments: &Value,
+        client: Option<&str>,
+        meta: &Value,
+    ) -> Result<Answer, String> {
         let allowed = ["harness", "profile", "period", "by"];
         let map = known_arguments(TOKENS, &allowed, arguments)?;
         let who = parse_who(&map)?;
@@ -122,9 +133,15 @@ impl Tools {
         let asked_period = parse_period(&map)?;
         let targets = self.asked(who, parse_profile(&map)?, client)?;
         let now = self.env.now();
+        // Another client's ids aren't Codex's, whatever they are called.
+        let codex_id = match self.harness(None, client) {
+            Ok(Harness::Codex) => codex::caller(meta),
+            _ => None,
+        };
         let mut shared = Map::new();
         if all && by == Some(By::Session) {
-            shared.insert("note".to_owned(), json!(self.asking(client)));
+            let note = self.asking(client, codex_id.is_some());
+            shared.insert("note".to_owned(), json!(note));
         }
         // A session and a limit window have spans of their own. Agents pass
         // a period with them anyway, so the result says it had no effect.
@@ -159,7 +176,8 @@ impl Tools {
                 .iter()
                 .map(|(harness, profile, show)| {
                     let mut row = self.named(*harness, profile, *show, all);
-                    let (usage, is_error) = report::usage(*harness, &profile.env, now, span, by);
+                    let (usage, is_error) =
+                        report::usage(*harness, &profile.env, now, span, by, codex_id);
                     if let Value::Object(usage) = usage {
                         row.extend(usage);
                     }
@@ -171,8 +189,9 @@ impl Tools {
     }
 
     /// Which row of every agent's sessions is the one asking. Without it,
-    /// Codex took another agent's session for its own.
-    fn asking(&self, client: Option<&str>) -> String {
+    /// Codex took another agent's session for its own. `named` says whether
+    /// Codex sent the session's id.
+    fn asking(&self, client: Option<&str>, named: bool) -> String {
         let caller = self.harness(None, client).and_then(|harness| {
             let (profile, show) = profiles::select(&self.env, harness, None)?;
             Ok((harness, show.then_some(profile.name)))
@@ -189,10 +208,11 @@ impl Tools {
             None => (format!("{name} row"), "agent's"),
         };
         let guess = match harness {
-            Harness::Droid | Harness::Antigravity => {
+            Harness::Codex if named => String::new(),
+            Harness::Codex | Harness::Droid | Harness::Antigravity => {
                 format!(" That row is {name}'s latest session, which may be another one.")
             }
-            Harness::ClaudeCode | Harness::Codex => String::new(),
+            Harness::ClaudeCode => String::new(),
         };
         format!(
             "The session asking is in the {row} only.{guess} If that row is unavailable, its tokens are unknown, not 0. Every other row is another {others} session."
@@ -446,7 +466,7 @@ mod tests {
 
     /// The JSON inside a result's text block, and whether it is an error.
     fn ask(tools: &Tools, name: &str, arguments: Value) -> (Value, bool) {
-        let result = tools.serve(name, &arguments, None);
+        let result = tools.serve(name, &arguments, None, &Value::Null);
         let text = result["content"][0]["text"].as_str().unwrap();
         (
             serde_json::from_str(text).unwrap(),
@@ -648,7 +668,8 @@ mod tests {
 
     #[test]
     fn the_calling_harness_is_the_default() {
-        let result = tools().serve(LIMITS, &Value::Null, Some("codex-mcp-client"));
+        let client = Some("codex-mcp-client");
+        let result = tools().serve(LIMITS, &Value::Null, client, &Value::Null);
         let text = result["content"][0]["text"].as_str().unwrap();
         let out: Value = serde_json::from_str(text).unwrap();
         assert_eq!(out["harness"], "codex");
@@ -762,29 +783,232 @@ mod tests {
     #[test]
     fn sessions_of_every_agent_say_which_one_is_asking() {
         let (_dir, tools) = log_tools();
-        let note = |tools: &Tools, client, harness| {
+        let note_with = |meta: Value, client, harness| {
             let arguments = json!({"harness": harness, "by": "session"});
-            let result = tools.serve(TOKENS, &arguments, client);
+            let result = tools.serve(TOKENS, &arguments, client, &meta);
             let text = result["content"][0]["text"].as_str().unwrap();
             serde_json::from_str::<Value>(text).unwrap()["note"].clone()
         };
+        let id = json!({"sessionId": "planted-session-codex"});
+        let note = |client, harness| note_with(id.clone(), client, harness);
         assert_eq!(
-            note(&tools, Some("codex-mcp-client"), "all"),
+            note(Some("codex-mcp-client"), "all"),
             "The session asking is in the codex row only. If that row is unavailable, its tokens are unknown, not 0. Every other row is another agent's session."
         );
         assert_eq!(
-            note(&tools, None, "all"),
+            note(None, "all"),
             "Which agent is asking isn't known, so don't take any row for the session asking."
+        );
+        // Without an id, Codex's row is a guess too.
+        assert_eq!(
+            note_with(Value::Null, Some("codex-mcp-client"), "all"),
+            "The session asking is in the codex row only. That row is codex's latest session, which may be another one. If that row is unavailable, its tokens are unknown, not 0. Every other row is another agent's session."
         );
         // Droid and agy name no session, so their row is a guess.
         assert_eq!(
-            note(&tools, Some("droid"), "all"),
+            note(Some("droid"), "all"),
             "The session asking is in the droid row only. That row is droid's latest session, which may be another one. If that row is unavailable, its tokens are unknown, not 0. Every other row is another agent's session."
         );
         // On its own, an agent's row has only its own note.
+        assert_eq!(note(Some("codex-mcp-client"), "antigravity"), Value::Null);
+    }
+
+    /// A Codex rollout in `/work/app`, started at 14:30 and `second`, that
+    /// used `input` tokens. `extra` goes into its `session_meta`.
+    fn rollout(dir: &TempDir, id: &str, second: u32, input: u64, extra: Value) {
+        let mut payload = json!({"id": id, "cwd": "/work/app"});
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        let usage = json!({"input_tokens": input});
+        let lines = [
+            json!({"timestamp": format!("2026-11-23T14:30:{second}Z"),
+                   "type": "session_meta", "payload": payload}),
+            json!({"timestamp": "2026-11-23T14:31:00Z", "type": "event_msg", "payload": {
+                "type": "token_count",
+                "info": {"total_token_usage": usage, "last_token_usage": usage}}}),
+        ];
+        dir.write(
+            &format!(".codex/sessions/2026/11/23/rollout-{id}.jsonl"),
+            &lines.map(|line| line.to_string()).join("\n"),
+        );
+    }
+
+    fn spawned_by(parent: &str) -> Value {
+        json!({"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}})
+    }
+
+    /// Tools that read the rollouts in `dir`.
+    fn rollout_tools(dir: &TempDir) -> Tools {
+        Tools::new(Env {
+            home: Some(dir.path().to_owned()),
+            cwd: Some("/work/app".into()),
+            now: Some(NOW),
+            started: Some(NOW),
+            ..Env::default()
+        })
+    }
+
+    /// Codex's session row for a call with `meta`.
+    fn codex_session(tools: &Tools, client: &str, meta: Value) -> Value {
+        let arguments = json!({"harness": "codex", "by": "session"});
+        let result = tools.serve(TOKENS, &arguments, Some(client), &meta);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("planted"), "{text}");
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn codex_names_the_session_its_tokens_are_for() {
+        let dir = TempDir::new("served-codex-ids");
+        let main = |id: &str| json!({"session_id": id});
+        rollout(&dir, "planted-a", 50, 700, main("planted-a"));
+        rollout(&dir, "planted-b", 52, 40, main("planted-b"));
+        // A user's fork is a session of its own.
+        let fork = json!({"session_id": "planted-fork", "forked_from_id": "planted-a"});
+        rollout(&dir, "planted-fork", 53, 3, fork);
+        // A subagent of the first session, one of its own, and a review,
+        // which names no parent.
+        for (id, input, source) in [
+            ("planted-sub", 20, spawned_by("planted-a")),
+            ("planted-nested", 9, spawned_by("planted-sub")),
+            ("planted-review", 1, json!({"subagent": "review"})),
+        ] {
+            let extra = json!({"session_id": "planted-a", "source": source});
+            rollout(&dir, id, 54, input, extra);
+        }
+        let tools = rollout_tools(&dir);
+        for (meta, total) in [
+            (
+                json!({"sessionId": "planted-a", "threadId": "planted-a"}),
+                730,
+            ),
+            (
+                json!({"sessionId": "planted-b", "threadId": "planted-b"}),
+                40,
+            ),
+            (
+                json!({"sessionId": "planted-a", "threadId": "planted-nested"}),
+                730,
+            ),
+            (
+                json!({"sessionId": "planted-fork", "threadId": "planted-fork"}),
+                3,
+            ),
+            (json!({"threadId": "planted-a"}), 730),
+            (json!({"threadId": "planted-b"}), 40),
+            (json!({"threadId": "planted-sub"}), 730),
+            (json!({"threadId": "planted-nested"}), 730),
+        ] {
+            let out = codex_session(&tools, "codex-mcp-client", meta.clone());
+            assert_eq!(out["total"], total, "{meta}");
+            assert_eq!(
+                out["matched_by"], "the session id Codex sent with this call",
+                "{meta}"
+            );
+        }
+    }
+
+    /// Codex 0.123 to 0.140 send only `threadId`, and their logs have no
+    /// `session_id`.
+    #[test]
+    fn an_older_codex_subagent_is_followed_up_to_its_main_session() {
+        let dir = TempDir::new("served-codex-old");
+        rollout(&dir, "planted-a", 50, 700, json!({}));
+        rollout(&dir, "planted-b", 52, 40, json!({}));
+        for (id, parent, input) in [
+            ("planted-sub", "planted-a", 20),
+            ("planted-nested", "planted-sub", 9),
+            // Its main session has no log, so its total isn't known.
+            ("planted-orphan", "planted-gone", 5),
+        ] {
+            let extra = json!({"source": spawned_by(parent)});
+            rollout(&dir, id, 54, input, extra);
+        }
+        // Logs that name each other end the search.
+        for (id, parent) in [("planted-x", "planted-y"), ("planted-y", "planted-x")] {
+            rollout(&dir, id, 54, 1, json!({"source": spawned_by(parent)}));
+        }
+        let tools = rollout_tools(&dir);
+        for (id, total) in [
+            ("planted-a", json!(729)),
+            ("planted-b", json!(40)),
+            ("planted-sub", json!(729)),
+            ("planted-nested", json!(729)),
+            ("planted-orphan", Value::Null),
+            ("planted-x", Value::Null),
+        ] {
+            let out = codex_session(&tools, "codex-mcp-client", json!({"threadId": id}));
+            assert_eq!(out["total"], total, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_codex_session_without_a_log_never_gets_another_ones_tokens() {
+        let dir = TempDir::new("served-codex-ephemeral");
+        rollout(&dir, "planted-a", 50, 700, json!({}));
+        let tools = rollout_tools(&dir);
+        for key in ["sessionId", "threadId"] {
+            for id in ["planted-ephemeral", "", "../planted-a"] {
+                let out = codex_session(&tools, "codex-mcp-client", json!({key: id}));
+                assert_eq!(
+                    out,
+                    json!({"harness": "codex", "unavailable": "no_session",
+                           "message": "These logs don't have the session Codex named. One run with --ephemeral has no log."})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_an_id_the_codex_session_is_called_a_guess() {
+        let dir = TempDir::new("served-codex-guess");
+        rollout(&dir, "planted-a", 50, 700, json!({}));
+        rollout(&dir, "planted-b", 52, 40, json!({}));
+        let tools = rollout_tools(&dir);
+        for (client, meta) in [
+            ("codex-mcp-client", Value::Null),
+            (
+                "codex-mcp-client",
+                json!({"sessionId": 7, "threadId": null}),
+            ),
+            // Another client's ids aren't Codex's.
+            ("claude-code", json!({"sessionId": "planted-a"})),
+        ] {
+            let out = codex_session(&tools, client, meta);
+            assert_eq!(out["total"], 40);
+            let how = out["matched_by"].as_str().unwrap();
+            assert!(how.starts_with("a guess:"), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_codex_id_is_found_only_in_the_profile_it_belongs_to() {
+        let (dir, work) = (TempDir::new("codex-home"), TempDir::new("codex-work"));
+        rollout(&dir, "planted-a", 50, 700, json!({}));
+        rollout(&work, "planted-b", 52, 40, json!({}));
+        let tools = Tools::new(Env {
+            profiles: Some(format!("codex:work={}/.codex", work.path().display())),
+            ..Env::clone(&rollout_tools(&dir).env)
+        });
+        let arguments = json!({"harness": "all", "by": "session"});
+        let meta = json!({"sessionId": "planted-a"});
+        let result = tools.serve(TOKENS, &arguments, Some("codex-mcp-client"), &meta);
+        let out: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let rows: Vec<(&Value, &Value, &Value)> = out["harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["harness"] == "codex")
+            .map(|row| (&row["profile"], &row["total"], &row["unavailable"]))
+            .collect();
         assert_eq!(
-            note(&tools, Some("codex-mcp-client"), "antigravity"),
-            Value::Null
+            rows,
+            [
+                (&json!("default"), &json!(700), &Value::Null),
+                (&json!("work"), &Value::Null, &json!("no_session")),
+            ]
         );
     }
 
@@ -802,7 +1026,7 @@ mod tests {
             ..Env::clone(&tools.env)
         });
         let arguments = json!({"harness": "all", "by": "session"});
-        let result = tools.serve(TOKENS, &arguments, Some("droid"));
+        let result = tools.serve(TOKENS, &arguments, Some("droid"), &Value::Null);
         let out: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         let droids: Vec<&Value> = out["harnesses"]
@@ -1066,7 +1290,9 @@ mod tests {
             calls.push((TOKENS, json!({"harness": "all", "by": by.name()})));
         }
         for (tool, arguments) in calls {
-            let text = tools.serve(tool, &arguments, None).to_string();
+            let text = tools
+                .serve(tool, &arguments, None, &Value::Null)
+                .to_string();
             for secret in [
                 "user-fixture",
                 "00000000-0000-4000-8000",

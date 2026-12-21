@@ -7,12 +7,14 @@
 //! starts with a copy of its parent's history, stamped in a burst, which
 //! isn't counted again.
 
-use std::io::BufRead;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use serde_json::Value;
 
-use super::{Event, Listing, Parsed, Tokens, count, has, key, lines, maybe_count, walk};
+use super::{Event, FileInfo, Listing, Parsed, Tokens, count, has, key, lines, maybe_count, walk};
 use crate::env::Env;
 use crate::time;
 
@@ -54,25 +56,79 @@ pub struct Meta {
     pub cwd: Option<String>,
     /// The thread that spawned this one, for a subagent.
     pub parent: Option<String>,
+    /// The main session, also for a subagent of a subagent. Older versions
+    /// don't write it.
+    session: Option<String>,
     /// Unix seconds.
     pub started: i64,
     forked: bool,
 }
 
-/// The first `session_meta` of a rollout, from its first few lines.
+impl Meta {
+    /// The thread this one counts toward: its main session or its parent.
+    /// `None` for a main session, and for a fork a user made, which is one.
+    fn above(&self) -> Option<&str> {
+        let session = self.session.as_deref().filter(|id| *id != self.id);
+        session.or(self.parent.as_deref())
+    }
+}
+
+/// The first `session_meta` of a rollout. Reads only its first few lines.
 pub fn meta(read: &mut dyn BufRead) -> Option<Meta> {
-    let mut found = None;
-    let mut seen = 0;
-    lines(read, |line| {
-        seen += 1;
-        if found.is_some() || seen > 5 || !has(line, b"session_meta") {
-            return;
+    let mut line = Vec::new();
+    for _ in 0..5 {
+        line.clear();
+        if read.read_until(b'\n', &mut line).ok()? == 0 {
+            return None;
         }
-        if let Ok(value) = serde_json::from_slice::<Value>(line) {
-            found = read_meta(&value);
+        if has(&line, b"session_meta")
+            && let Ok(value) = serde_json::from_slice::<Value>(&line)
+            && let Some(meta) = read_meta(&value)
+        {
+            return Some(meta);
         }
-    });
-    found
+    }
+    None
+}
+
+/// The id of the calling session in a request's `_meta`. `sessionId` is the
+/// main session's, also when a subagent calls. Older versions send only
+/// `threadId`, which is a subagent's own.
+pub fn caller(meta: &Value) -> Option<&str> {
+    meta["sessionId"]
+        .as_str()
+        .or_else(|| meta["threadId"].as_str())
+}
+
+/// The rollouts of the main session that `id` is or belongs to, with those
+/// of its subagents. `None` when there is no rollout of that session. `id`
+/// comes from outside, so it is only compared with the ids in the logs.
+pub fn session_files(env: &Env, id: &str) -> Option<Vec<FileInfo>> {
+    let logs: Vec<(Meta, FileInfo)> = files(env)
+        .files
+        .into_iter()
+        .filter_map(|file| {
+            let mut reader = BufReader::new(File::open(&file.path).ok()?);
+            Some((meta(&mut reader)?, file))
+        })
+        .collect();
+    let by_id: HashMap<&str, &Meta> = logs.iter().map(|(m, _)| (m.id.as_str(), m)).collect();
+    let main = |id: &str| -> Option<&str> {
+        let mut meta = by_id.get(id)?;
+        // Codex nests subagents a few levels deep at most. The bound keeps
+        // logs that name each other from looping.
+        for _ in 0..32 {
+            match meta.above() {
+                Some(above) => meta = by_id.get(above)?,
+                None => return Some(&meta.id),
+            }
+        }
+        None
+    };
+    let session = main(id)?;
+    let belongs = |meta: &Meta| main(&meta.id) == Some(session);
+    let files = logs.iter().filter(|(meta, _)| belongs(meta));
+    Some(files.map(|(_, file)| file.clone()).collect())
 }
 
 fn read_meta(line: &Value) -> Option<Meta> {
@@ -88,6 +144,7 @@ fn read_meta(line: &Value) -> Option<Meta> {
         cwd: payload["cwd"].as_str().map(str::to_owned),
         forked: parent.is_some() || payload["forked_from_id"].is_string(),
         parent,
+        session: payload["session_id"].as_str().map(str::to_owned),
         started: payload["timestamp"]
             .as_str()
             .or_else(|| line["timestamp"].as_str())
