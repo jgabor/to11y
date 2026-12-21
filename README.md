@@ -23,6 +23,14 @@ For the Antigravity IDE, add `"to11y": { "command": "to11y" }` under
 `mcpServers` in `~/.gemini/antigravity-ide/mcp_config.json`. Set
 `TO11Y_HARNESS` for an MCP client to11y doesn't recognize.
 
+Droid shows its model only the names of MCP tools, not what they are for, so
+it may not think of to11y. If it doesn't, add this to `~/.factory/AGENTS.md`:
+
+```md
+For usage limits, quotas, reset times, or token use of any coding agent
+(Claude Code, Codex, Droid, Antigravity), use the to11y MCP tools.
+```
+
 ## Tools
 
 The MCP server offers two tools:
