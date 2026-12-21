@@ -725,6 +725,41 @@ pub(crate) fn percent(value: f64) -> Value {
     }
 }
 
+/// A rate that is safe to keep up, to two significant digits. It is rounded
+/// down, since a higher rate runs out before the reset.
+fn safe_rate(value: f64) -> Value {
+    if value <= 0.0 {
+        return json!(0);
+    }
+    let places = 1 - value.log10().floor() as i32;
+    let scale = 10f64.powi(places.abs());
+    let print = |digits: f64| {
+        if places > 0 {
+            digits / scale
+        } else {
+            digits * scale
+        }
+    };
+    let digits = if places > 0 {
+        value * scale
+    } else {
+        value / scale
+    };
+    // The nearest first, so that 0.29 stays 0.29. As a binary fraction it is
+    // a hair under 29 hundredths.
+    let nearest = print(digits.round());
+    let safe = if nearest <= value {
+        nearest
+    } else {
+        print(digits.round() - 1.0)
+    };
+    if safe.fract() == 0.0 {
+        json!(safe as i64)
+    } else {
+        json!(safe)
+    }
+}
+
 fn row(a: &Assessed) -> Map<String, Value> {
     let mut row = Map::new();
     row.insert("window".to_owned(), json!(a.window.id));
@@ -763,7 +798,7 @@ fn pacing(a: &Assessed) -> Value {
     put(
         &mut row,
         "safe_percent_per_hour",
-        a.pace.safe_percent_per_hour.map_or(Value::Null, percent),
+        a.pace.safe_percent_per_hour.map_or(Value::Null, safe_rate),
     );
     Value::Object(row)
 }
@@ -1105,6 +1140,33 @@ mod tests {
             serde_json::from_str(text).unwrap(),
             result["isError"] == true,
         )
+    }
+
+    #[test]
+    fn a_safe_rate_is_never_above_the_exact_one() {
+        for (exact, printed) in [
+            (0.0715, json!(0.071)),
+            (0.000_123, json!(0.000_12)),
+            (0.29, json!(0.29)),
+            (0.999, json!(0.99)),
+            (1.0, json!(1)),
+            (6.79, json!(6.7)),
+            (14.28, json!(14)),
+            (100.0, json!(100)),
+            (399.9, json!(390)),
+            (0.0, json!(0)),
+        ] {
+            assert_eq!(safe_rate(exact), printed, "{exact}");
+        }
+        // Every share left, over every number of minutes up to a month.
+        for minutes in (15..=43_200).step_by(7) {
+            for remaining in [0.1, 1.0, 7.0, 33.3, 40.0, 99.9, 100.0] {
+                let exact = remaining / (f64::from(minutes) / 60.0);
+                let printed = safe_rate(exact).as_f64().unwrap();
+                assert!(printed <= exact, "{printed} > {exact}");
+                assert!(printed > exact * 0.9, "{printed} is far under {exact}");
+            }
+        }
     }
 
     #[test]

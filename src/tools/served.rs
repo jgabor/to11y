@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Target, Tools, failure, harness_names, known_arguments, parse_period, parse_profile, percent,
-    place, put, result, saved_copy, text,
+    place, put, result, safe_rate, saved_copy, text,
 };
 use crate::cache::Reading;
 use crate::model::{Harness, Origin, Snapshot, Unavailable};
@@ -430,7 +430,8 @@ fn window(a: &Assessed, until: impl Fn(i64) -> Value) -> Value {
         row.insert("runs_out_in".to_owned(), until(at));
     }
     if a.pace.verdict == Verdict::OverPace {
-        let safe = a.pace.safe_percent_per_hour.map_or(Value::Null, percent);
+        let safe = a.pace.safe_percent_per_hour;
+        let safe = safe.map_or(Value::Null, safe_rate);
         put(&mut row, "safe_percent_per_hour", safe);
     }
     Value::Object(row)
@@ -606,7 +607,7 @@ mod tests {
             assert_eq!(window["verdict"], "over_pace", "{out}");
             assert_eq!(window["runs_out_in"], "4d 11h");
             assert_eq!(window["runs_out_at"], "2026-11-28T01:31:53Z");
-            assert_eq!(window["safe_percent_per_hour"], 0.1);
+            assert_eq!(window["safe_percent_per_hour"], 0.071);
         }
     }
 

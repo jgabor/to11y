@@ -970,3 +970,20 @@ fn an_expired_sign_in_reports_depletion_before_reset_and_reset_passed_after() {
             .is_none()
     );
 }
+
+/// The committed Codex fixture with 60% used. It resets in 23 days 7 hours.
+fn heavy_codex() -> String {
+    let path = std::path::Path::new(common::FIXTURES).join("codex.json");
+    let mut codex: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    codex["rate_limit"]["primary_window"]["used_percent"] = json!(60);
+    codex.to_string()
+}
+
+#[test]
+fn the_safe_rate_is_one_that_lasts() {
+    let sandbox = Sandbox::new("cli-safe-rate").own_fixtures();
+    sandbox.fixture("codex.json", &heavy_codex());
+    let out = json_line(&run(&sandbox, &["usage_pace", "--harness", "codex"]));
+    // 40% over 559.5 hours is 0.0715.
+    assert_eq!(out["windows"][0]["safe_percent_per_hour"], 0.071);
+}
