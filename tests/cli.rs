@@ -987,3 +987,24 @@ fn the_safe_rate_is_one_that_lasts() {
     // 40% over 559.5 hours is 0.0715.
     assert_eq!(out["windows"][0]["safe_percent_per_hour"], 0.071);
 }
+
+#[test]
+fn limit_windows_without_logs_have_no_token_counts() {
+    let sandbox = Sandbox::new("cli-no-logs").own_fixtures();
+    sandbox.fixture("codex.json", &heavy_codex());
+    let args = ["token_usage_limit_windows", "--harness", "codex"];
+    let out = run(&sandbox, &args);
+    assert_eq!(out.status.code(), Some(0));
+    let out = json_line(&out);
+    let window = &out["windows"][0];
+    assert_eq!(window["used_percent"], 60);
+    assert_eq!(window["started"], "6d 16h ago");
+    assert!(window.get("tokens").is_none(), "{out}");
+    assert_eq!(out["unavailable"], "no_logs");
+    assert_eq!(out["message"], "No Codex logs in ~/.codex/sessions.");
+    // Logs that are there and hold no use are 0 tokens.
+    std::fs::create_dir_all(sandbox.root().join("home/.codex/sessions")).unwrap();
+    let out = json_line(&run(&sandbox, &args));
+    assert_eq!(out["windows"][0]["tokens"]["total"], 0);
+    assert!(out.get("unavailable").is_none(), "{out}");
+}

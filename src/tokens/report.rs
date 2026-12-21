@@ -228,9 +228,34 @@ struct Spent {
     window: Window,
     /// When a running window began: `resets_at` minus its length.
     began: Option<i64>,
-    /// The tokens and requests of the models it limits. `None` when a scoped
-    /// window matches no model in the logs.
-    tokens: Option<(Tokens, usize)>,
+    tokens: Count,
+}
+
+/// The tokens of the models a window limits.
+enum Count {
+    /// Tokens and requests.
+    Used(Tokens, usize),
+    /// The window has a scope, and no model in the logs matches it.
+    NoModel,
+    /// There are no logs to count.
+    NoLogs,
+}
+
+impl Count {
+    /// Adds the count to a window's row, with `fields` as in `rows`.
+    fn put(self, row: &mut Map<String, Value>, harness: Harness, fields: Fields) {
+        match self {
+            Count::Used(tokens, requests) => {
+                let tokens = fields(harness, &tokens, requests);
+                row.insert("tokens".to_owned(), tokens.into());
+            }
+            Count::NoModel => {
+                row.insert("note".to_owned(), json!(NO_MODEL));
+            }
+            // Said once for all the windows, by `no_logs`.
+            Count::NoLogs => {}
+        }
+    }
 }
 
 /// Tokens spent in each limit window since it began, by the models the
@@ -243,7 +268,7 @@ fn spent(harness: Harness, env: &Env, now: i64, snapshot: &Snapshot) -> Vec<Spen
             .flatten()
     };
     let since = windows.iter().filter_map(start).min().unwrap_or(now);
-    let found = scan(harness, env, since, now);
+    let found = has_logs(harness, env).then(|| scan(harness, env, since, now));
     let scopes: Vec<&str> = snapshot
         .windows
         .iter()
@@ -255,12 +280,19 @@ fn spent(harness: Harness, env: &Env, now: i64, snapshot: &Snapshot) -> Vec<Spen
         .map(|window| {
             let began = start(&window);
             let all = window.scope == "all";
-            let (tokens, requests) = sum(found.events.iter().filter(|e| {
-                began.is_some_and(|began| e.at >= began)
-                    && (all || best_scope(&e.model, &scopes) == Some(window.scope.as_str()))
-            }));
+            let tokens = found.as_ref().map_or(Count::NoLogs, |found| {
+                let (tokens, requests) = sum(found.events.iter().filter(|e| {
+                    began.is_some_and(|began| e.at >= began)
+                        && (all || best_scope(&e.model, &scopes) == Some(window.scope.as_str()))
+                }));
+                if all || requests > 0 {
+                    Count::Used(tokens, requests)
+                } else {
+                    Count::NoModel
+                }
+            });
             Spent {
-                tokens: (all || requests > 0).then_some((tokens, requests)),
+                tokens,
                 window,
                 began,
             }
@@ -291,17 +323,14 @@ pub fn limit_windows(
                 return Value::Object(row);
             };
             row.insert("started".to_owned(), ago(now, began));
-            match spent.tokens {
-                Some((tokens, requests)) => row.insert(
-                    "tokens".to_owned(),
-                    tokens_json(harness, &tokens, requests).into(),
-                ),
-                None => row.insert("note".to_owned(), json!(NO_MODEL)),
-            };
+            spent.tokens.put(&mut row, harness, tokens_json);
             Value::Object(row)
         })
         .collect();
     out.insert("windows".to_owned(), rows.into());
+    if !has_logs(harness, env) {
+        no_logs(&mut out, harness, env);
+    }
     out.insert(
         "note".to_owned(),
         json!("Tokens are from this machine's logs only. The provider's percent also counts other devices and the web."),
@@ -374,9 +403,15 @@ fn session_usage(harness: Harness, env: &Env, now: i64) -> Answer {
     (Value::Object(out), false)
 }
 
-/// The windows of `token_usage` by limit window.
-pub fn window_usage(harness: Harness, env: &Env, now: i64, snapshot: &Snapshot) -> Value {
-    spent(harness, env, now, snapshot)
+/// The windows of `token_usage` by limit window, and why they have no tokens
+/// when there are no logs.
+pub fn window_usage(
+    harness: Harness,
+    env: &Env,
+    now: i64,
+    snapshot: &Snapshot,
+) -> Map<String, Value> {
+    let windows: Vec<Value> = spent(harness, env, now, snapshot)
         .into_iter()
         .map(|spent| {
             let mut row = Map::new();
@@ -390,17 +425,16 @@ pub fn window_usage(harness: Harness, env: &Env, now: i64, snapshot: &Snapshot) 
                 crate::tools::percent(spent.window.used_percent),
             );
             row.insert("started".to_owned(), ago(now, began));
-            match spent.tokens {
-                Some((tokens, requests)) => row.insert(
-                    "tokens".to_owned(),
-                    channels(harness, &tokens, requests).into(),
-                ),
-                None => row.insert("note".to_owned(), json!(NO_MODEL)),
-            };
+            spent.tokens.put(&mut row, harness, channels);
             Value::Object(row)
         })
-        .collect::<Vec<_>>()
-        .into()
+        .collect();
+    let mut out = Map::new();
+    out.insert("windows".to_owned(), windows.into());
+    if !has_logs(harness, env) {
+        no_logs(&mut out, harness, env);
+    }
+    out
 }
 
 /// The most specific scope among `scopes` whose words appear in `model`.
@@ -463,10 +497,12 @@ fn coverage(harness: Harness) -> Option<&'static str> {
 
 /// The events of a period, or `None` when there are no logs to scan.
 fn scan_period(harness: Harness, env: &Env, now: i64, period: Period) -> Option<Scan> {
-    roots(harness, env)
-        .iter()
-        .any(|root| root.is_dir())
-        .then(|| scan(harness, env, now - period.seconds(), now))
+    has_logs(harness, env).then(|| scan(harness, env, now - period.seconds(), now))
+}
+
+/// Whether the harness has a folder of logs, even an empty one.
+fn has_logs(harness: Harness, env: &Env) -> bool {
+    roots(harness, env).iter().any(|root| root.is_dir())
 }
 
 /// Runs a period scan and fills in the common fields, or says why there's
@@ -529,13 +565,19 @@ fn header(harness: Harness) -> Map<String, Value> {
 }
 
 fn unavailable(harness: Harness, env: &Env) -> Answer {
+    let mut out = header(harness);
+    no_logs(&mut out, harness, env);
+    (Value::Object(out), true)
+}
+
+/// Says that there are no logs, and where they would be.
+fn no_logs(out: &mut Map<String, Value>, harness: Harness, env: &Env) {
     let candidates = roots(harness, env);
     let folder = candidates
         .iter()
         .find(|root| root.parent().is_some_and(Path::is_dir))
         .or_else(|| candidates.first())
         .map(|root| display_source_path(harness, root, env));
-    let mut out = header(harness);
     out.insert("unavailable".to_owned(), json!("no_logs"));
     out.insert(
         "message".to_owned(),
@@ -544,7 +586,6 @@ fn unavailable(harness: Harness, env: &Env) -> Answer {
             None => format!("No {} logs: the home directory isn't set.", label(harness)),
         }),
     );
-    (Value::Object(out), true)
 }
 
 fn no_session(harness: Harness, message: &str) -> Answer {
@@ -615,6 +656,9 @@ fn tokens_json(harness: Harness, t: &Tokens, requests: usize) -> Map<String, Val
     out
 }
 
+/// `channels` or `tokens_json`.
+type Fields = fn(Harness, &Tokens, usize) -> Map<String, Value>;
+
 /// A model or project, its tokens, and its requests.
 type Group = (String, Tokens, usize);
 
@@ -660,12 +704,7 @@ fn projects(events: &[Event], env: &Env) -> Vec<Group> {
 
 /// One row per group: its name under `key`, and its tokens as `fields`
 /// gives them.
-fn rows(
-    groups: Vec<Group>,
-    key: &str,
-    harness: Harness,
-    fields: fn(Harness, &Tokens, usize) -> Map<String, Value>,
-) -> Value {
+fn rows(groups: Vec<Group>, key: &str, harness: Harness, fields: Fields) -> Value {
     groups
         .into_iter()
         .map(|(name, tokens, requests)| {

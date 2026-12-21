@@ -69,6 +69,9 @@ row is the one asking. Droid and Antigravity don't tell to11y their session,
 so it takes their latest. Droid keeps one total for a session, so there
 `tokens` isn't split by model, and `selected_model` is only the one selected.
 
+Without logs, a limit window has no `tokens`, and the result has
+`"unavailable": "no_logs"` next to `windows`.
+
 ## Command line
 
 The command line has a command for each question:

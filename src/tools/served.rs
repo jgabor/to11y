@@ -150,7 +150,7 @@ impl Tools {
                     let row = self.named(*harness, profile, *show, all);
                     reading_row(row, *harness, profile, reading, now, |snapshot| {
                         let windows = report::window_usage(*harness, &profile.env, now, snapshot);
-                        (Map::from_iter([("windows".to_owned(), windows)]), None)
+                        (windows, None)
                     })
                 })
                 .collect()
@@ -609,6 +609,50 @@ mod tests {
             assert_eq!(window["runs_out_at"], "2026-11-28T01:31:53Z");
             assert_eq!(window["safe_percent_per_hour"], 0.071);
         }
+    }
+
+    /// Two Codex limits, one of them for a model of its own.
+    fn two_codex_limits() -> Value {
+        let window = json!({"used_percent": 60, "limit_window_seconds": 604_800,
+                            "reset_at": NOW + 86_400});
+        json!({"rate_limit": {"primary_window": window},
+               "additional_rate_limits": [
+                   {"limit_name": "Spark", "rate_limit": {"primary_window": window}}]})
+    }
+
+    #[test]
+    fn missing_logs_are_not_zero_tokens() {
+        let (dir, tools) = codex_tools("served-no-logs", two_codex_limits());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let tools = Tools::new(Env {
+            home: Some(home.clone()),
+            ..Env::clone(&tools.env)
+        });
+        let window = |id: &str| json!({"window": id, "used_percent": 60, "started": "6d ago"});
+        for harness in ["codex", "all"] {
+            let arguments = json!({"harness": harness, "by": "window"});
+            let (out, error) = ask(&tools, TOKENS, arguments);
+            assert!(!error, "{out}");
+            let row = if harness == "all" {
+                &out["harnesses"][1]
+            } else {
+                &out
+            };
+            assert_eq!(
+                row["windows"],
+                json!([window("weekly"), window("spark:weekly")])
+            );
+            assert_eq!(row["unavailable"], "no_logs");
+            assert_eq!(row["message"], "No Codex logs in ~/.codex/sessions.");
+        }
+        // Logs that are there and hold no use are 0 tokens.
+        std::fs::create_dir_all(home.join(".codex/sessions")).unwrap();
+        let arguments = json!({"harness": "codex", "by": "window"});
+        let (out, _) = ask(&tools, TOKENS, arguments);
+        assert_eq!(out["windows"][0]["tokens"]["total"], 0);
+        assert!(out["windows"][1]["note"].is_string());
+        assert!(out.get("unavailable").is_none(), "{out}");
     }
 
     #[test]
