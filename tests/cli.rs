@@ -1029,3 +1029,22 @@ fn a_reading_without_windows_leaves_blocks_unknown() {
         );
     }
 }
+
+#[test]
+fn credits_say_when_it_is_unknown_whether_they_are_on() {
+    let sandbox = Sandbox::new("cli-unknown-credits").own_fixtures();
+    sandbox.fixture(
+        "droid.json",
+        r#"{"limits": {}, "extraUsageAllowed": true, "extraUsageBalanceCents": 250}"#,
+    );
+    // The second answer comes from the cache.
+    for _ in 0..2 {
+        let args = ["usage_extra_credits", "--harness", "droid"];
+        let out = json_line(&run(&sandbox, &args));
+        assert_eq!(
+            out,
+            json!({"harness": "droid", "credits": {
+                "enabled": "unknown", "balance": {"amount": 2.5, "currency": "USD"}}})
+        );
+    }
+}

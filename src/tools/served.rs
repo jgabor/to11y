@@ -356,7 +356,7 @@ fn limits(
     out.insert(
         "credits".to_owned(),
         match &snapshot.credits {
-            Some(credits) => credits.to_json(),
+            Some(credits) => credits.report(),
             None => json!("none reported"),
         },
     );
@@ -679,6 +679,22 @@ mod tests {
             assert_eq!(row["blocked"], "unknown", "{out}");
             assert_eq!(row["windows"], json!([]));
         }
+    }
+
+    #[test]
+    fn credits_that_may_be_on_or_off_say_so() {
+        let dir = TempDir::new("served-unknown-credits");
+        dir.write("droid.json", r#"{"limits": {}, "extraUsageAllowed": true}"#);
+        let tools = Tools::new(Env {
+            now: Some(NOW),
+            fixtures: Some(dir.path().to_owned()),
+            ..Env::default()
+        });
+        let (out, _) = ask(&tools, LIMITS, json!({"harness": "droid"}));
+        assert_eq!(out["credits"], json!({"enabled": "unknown"}));
+        let (out, _) = ask(&tools, LIMITS, json!({"harness": "all"}));
+        let droid = &out["harnesses"][2];
+        assert_eq!(droid["credits"], json!({"enabled": "unknown"}));
     }
 
     #[test]

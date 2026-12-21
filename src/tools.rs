@@ -908,7 +908,7 @@ fn blocked(out: &mut Map<String, Value>, scopes: &[Scope], now: i64) {
 fn credits(out: &mut Map<String, Value>, snapshot: &Snapshot) {
     match &snapshot.credits {
         Some(credits) => {
-            out.insert("credits".to_owned(), credits.to_json());
+            out.insert("credits".to_owned(), credits.report());
         }
         None => {
             out.insert(

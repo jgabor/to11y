@@ -58,7 +58,8 @@ In `usage_limits`:
   the command `rate_limit_status`. A window that has quota left but waits for
   an exhausted one is `not_exhausted`, and can be used again when that one
   resets.
-- `credits` is there even when credits are off.
+- `credits` is there even when credits are off. `"enabled": "unknown"` means
+  the provider didn't say whether they are on.
 - A window forecast to run out has `runs_out_at` and `runs_out_in`. One that
   has just started has `"forecast": "too_early"`.
 - With `all`, `windows` has only the tightest limit of each scope that isn't
