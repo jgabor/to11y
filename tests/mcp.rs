@@ -221,11 +221,15 @@ struct Raw {
 
 impl Raw {
     fn start(sandbox: &Sandbox) -> Self {
+        Self::start_with(sandbox, Stdio::null())
+    }
+
+    fn start_with(sandbox: &Sandbox, stderr: Stdio) -> Self {
         let mut child = sandbox
             .std_command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -262,10 +266,14 @@ impl Raw {
     }
 
     fn initialize(&mut self, version: &str) -> Value {
+        self.initialize_as("raw-test", version)
+    }
+
+    fn initialize_as(&mut self, client: &str, version: &str) -> Value {
         self.send(
             json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
             "protocolVersion": version, "capabilities": {},
-            "clientInfo": {"name": "raw-test", "version": "1"}}}),
+            "clientInfo": {"name": client, "version": "1"}}}),
         );
         let reply = self.next(Duration::from_secs(5)).unwrap();
         self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
@@ -676,4 +684,62 @@ async fn a_session_over_mcp_rejects_non_active_profiles() {
     assert_eq!(text(&other_codex)["unavailable"], "no_session");
     assert_eq!(text(&other_codex)["profile"], "work");
     codex_client.cancel().await.unwrap();
+}
+
+/// Codex names the calling session in `_meta`, in either lifecycle. Two
+/// sessions that start together in one folder can't be told apart without.
+#[test]
+fn codex_sessions_in_one_folder_each_get_their_own_tokens() {
+    let sandbox = Sandbox::new("raw-codex-ids");
+    let cwd = std::env::current_dir().unwrap();
+    for (id, second, input) in [("planted-a", 50, 700), ("planted-b", 52, 40)] {
+        let meta = json!({"timestamp": format!("2026-11-23T14:30:{second}Z"), "type": "session_meta",
+            "payload": {"id": id, "session_id": id, "cwd": cwd}});
+        let usage = json!({"input_tokens": input, "cached_input_tokens": 0, "output_tokens": 5});
+        let count = json!({"timestamp": "2026-11-23T14:31:00Z", "type": "event_msg",
+            "payload": {"type": "token_count",
+                        "info": {"total_token_usage": usage, "last_token_usage": usage}}});
+        sandbox.write(
+            &format!("home/.codex/sessions/2026/11/23/rollout-{id}.jsonl"),
+            &format!("{meta}\n{count}\n"),
+        );
+    }
+    let log = sandbox.root().join("stderr");
+    let mut said = String::new();
+    for modern in [false, true] {
+        let stderr = std::fs::File::create(&log).unwrap();
+        let mut raw = Raw::start_with(&sandbox, stderr.into());
+        if !modern {
+            raw.initialize_as("codex-mcp-client", "2025-06-18");
+        }
+        for (id, total) in [
+            ("planted-a", Some(705)),
+            ("planted-b", Some(45)),
+            ("planted-ephemeral", None),
+        ] {
+            let mut meta = json!({"sessionId": id, "threadId": id});
+            if modern {
+                meta["io.modelcontextprotocol/protocolVersion"] = json!("2026-07-28");
+                meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
+                meta["io.modelcontextprotocol/clientInfo"] =
+                    json!({"name": "codex-mcp-client", "version": "1"});
+            }
+            raw.send(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "token_usage", "arguments": {"by": "session"}, "_meta": meta}}),
+            );
+            let reply = raw.next(5 * SECOND).unwrap();
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            let out: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(out["total"].as_u64(), total, "{out}");
+            if total.is_none() {
+                assert_eq!(out["unavailable"], "no_session");
+            }
+            said += &reply.to_string();
+        }
+        assert!(raw.close(5 * SECOND).success());
+        said += &std::fs::read_to_string(&log).unwrap();
+    }
+    assert!(said.contains("client codex-mcp-client"), "{said}");
+    assert!(!said.contains("planted"), "{said}");
 }

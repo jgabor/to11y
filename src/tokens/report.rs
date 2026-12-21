@@ -115,7 +115,13 @@ enum Session {
 
 const DROID_MATCH: &str = "the latest Droid session";
 
-fn find_session(harness: Harness, env: &Env) -> Result<Session, &'static str> {
+/// `codex_id` is the calling session's id, when Codex is calling and sent
+/// one.
+fn find_session(
+    harness: Harness,
+    env: &Env,
+    codex_id: Option<&str>,
+) -> Result<Session, &'static str> {
     let (events, matched_by) = match harness {
         Harness::ClaudeCode => {
             let (id, matched_by) = claude::current_session(env)
@@ -128,15 +134,29 @@ fn find_session(harness: Harness, env: &Env) -> Result<Session, &'static str> {
             let files = claude::session_files(env, &id);
             (scan_files(harness, &files).events, matched_by)
         }
-        Harness::Codex => match (codex_session(env), env.cli) {
-            (Some(events), false) => (
-                events,
-                "the Codex session in this directory that started to11y",
-            ),
-            (Some(events), true) => (events, "the latest Codex session in this directory"),
-            (None, false) => return Err("No Codex session in this directory started to11y."),
-            (None, true) => return Err("No Codex session started in this directory."),
-        },
+        Harness::Codex => {
+            if let Some(id) = codex_id {
+                let files = codex::session_files(env, id).ok_or(
+                    "These logs don't have the session Codex named. One run with --ephemeral has no log.",
+                )?;
+                (
+                    scan_files(harness, &files).events,
+                    "the session id Codex sent with this call",
+                )
+            } else {
+                match (codex_session(env), env.cli) {
+                    (Some(events), false) => (
+                        events,
+                        "a guess: the latest Codex session that could have started to11y in this directory",
+                    ),
+                    (Some(events), true) => (events, "the latest Codex session in this directory"),
+                    (None, false) => {
+                        return Err("No Codex session in this directory started to11y.");
+                    }
+                    (None, true) => return Err("No Codex session started in this directory."),
+                }
+            }
+        }
         Harness::Droid => {
             return droid::latest_session(env)
                 .map(Session::Total)
@@ -157,7 +177,7 @@ fn find_session(harness: Harness, env: &Env) -> Result<Session, &'static str> {
 
 /// The tokens of the session that's calling.
 pub fn session(harness: Harness, env: &Env, now: i64) -> Answer {
-    let found = match find_session(harness, env) {
+    let found = match find_session(harness, env, None) {
         Ok(found) => found,
         Err(message) => return no_session(harness, message),
     };
@@ -187,11 +207,11 @@ pub fn session(harness: Harness, env: &Env, now: i64) -> Answer {
     (Value::Object(out), false)
 }
 
-/// Codex starts an MCP server in the session's directory, right after
-/// the session starts, and passes no session id. The match is the latest
-/// session in this directory that started before to11y did.
-/// The Codex session in to11y's directory that started to11y. From the
-/// command line, no session started it, so it is the latest one there.
+/// The Codex session that started to11y, when the call doesn't name it.
+/// Codex starts an MCP server in the session's directory, right after the
+/// session starts, so this guesses the latest session there that started
+/// before to11y did. From the command line, no session started to11y, so it
+/// is the latest one there.
 fn codex_session(env: &Env) -> Option<Vec<Event>> {
     let cwd = env.cwd.as_ref()?.to_str()?;
     let started = env.started();
@@ -310,10 +330,17 @@ pub fn limit_windows(
 }
 
 /// One harness's row in `token_usage`, for every `by` but `window`, which
-/// needs a reading of the limits.
-pub fn usage(harness: Harness, env: &Env, now: i64, period: Period, by: Option<By>) -> Answer {
+/// needs a reading of the limits. `codex_id` is for `find_session`.
+pub fn usage(
+    harness: Harness,
+    env: &Env,
+    now: i64,
+    period: Period,
+    by: Option<By>,
+    codex_id: Option<&str>,
+) -> Answer {
     if by == Some(By::Session) {
-        return session_usage(harness, env, now);
+        return session_usage(harness, env, now, codex_id);
     }
     let Some(found) = scan_period(harness, env, now, period) else {
         return unavailable(harness, env);
@@ -341,8 +368,8 @@ pub fn usage(harness: Harness, env: &Env, now: i64, period: Period, by: Option<B
     (Value::Object(out), false)
 }
 
-fn session_usage(harness: Harness, env: &Env, now: i64) -> Answer {
-    let found = match find_session(harness, env) {
+fn session_usage(harness: Harness, env: &Env, now: i64, codex_id: Option<&str>) -> Answer {
+    let found = match find_session(harness, env, codex_id) {
         Ok(found) => found,
         Err(message) => return no_session(harness, message),
     };
