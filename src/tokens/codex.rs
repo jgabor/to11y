@@ -14,6 +14,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::pick::{Field, Node, pick};
 use super::{Event, FileInfo, Listing, Parsed, Tokens, count, has, key, lines, maybe_count, walk};
 use crate::env::Env;
 use crate::time;
@@ -49,6 +50,49 @@ pub fn files(env: &Env) -> Listing {
     }
 }
 
+/// What to11y reads of the lines of a rollout, of any type.
+const LINE: &[Field] = &[
+    Field("type", &[]),
+    Field("timestamp", &[]),
+    Field("payload", PAYLOAD),
+];
+const PAYLOAD: &[Field] = &[
+    // `session_meta`
+    Field("id", &[]),
+    Field("cwd", &[]),
+    Field("session_id", &[]),
+    Field("forked_from_id", &[]),
+    Field("timestamp", &[]),
+    Field(
+        "source",
+        &[Field(
+            "subagent",
+            &[Field("thread_spawn", &[Field("parent_thread_id", &[])])],
+        )],
+    ),
+    // `turn_context`
+    Field("model", &[]),
+    // `token_usage_record`
+    Field("response_id", &[]),
+    Field("usage", USAGE),
+    // `event_msg`
+    Field("type", &[]),
+    Field(
+        "info",
+        &[
+            Field("total_token_usage", USAGE),
+            Field("last_token_usage", USAGE),
+        ],
+    ),
+];
+const USAGE: &[Field] = &[
+    Field("input_tokens", &[]),
+    Field("cached_input_tokens", &[]),
+    Field("cache_write_input_tokens", &[]),
+    Field("output_tokens", &[]),
+    Field("reasoning_output_tokens", &[]),
+];
+
 /// What the first `session_meta` of a rollout says.
 #[derive(Debug, Default, PartialEq)]
 pub struct Meta {
@@ -82,7 +126,7 @@ pub fn meta(read: &mut dyn BufRead) -> Option<Meta> {
             return None;
         }
         if has(&line, b"session_meta")
-            && let Ok(value) = serde_json::from_slice::<Value>(&line)
+            && let Ok(value) = pick(&line, LINE)
             && let Some(meta) = read_meta(&value)
         {
             return Some(meta);
@@ -131,7 +175,7 @@ pub fn session_files(env: &Env, id: &str) -> Option<Vec<FileInfo>> {
     Some(files.map(|(_, file)| file.clone()).collect())
 }
 
-fn read_meta(line: &Value) -> Option<Meta> {
+fn read_meta(line: &Node) -> Option<Meta> {
     if line["type"] != "session_meta" {
         return None;
     }
@@ -142,7 +186,7 @@ fn read_meta(line: &Value) -> Option<Meta> {
     Some(Meta {
         id: payload["id"].as_str()?.to_owned(),
         cwd: payload["cwd"].as_str().map(str::to_owned),
-        forked: parent.is_some() || payload["forked_from_id"].is_string(),
+        forked: parent.is_some() || payload["forked_from_id"].as_str().is_some(),
         parent,
         session: payload["session_id"].as_str().map(str::to_owned),
         started: payload["timestamp"]
@@ -166,7 +210,7 @@ pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
         {
             return;
         }
-        match serde_json::from_slice::<Value>(line) {
+        match pick(line, LINE) {
             Ok(value) => state.read(&value, &mut parsed.events),
             Err(_) => parsed.skipped += 1,
         }
@@ -188,7 +232,7 @@ struct State {
 }
 
 impl State {
-    fn read(&mut self, line: &Value, events: &mut Vec<Event>) {
+    fn read(&mut self, line: &Node, events: &mut Vec<Event>) {
         let at_ms = line["timestamp"].as_str().and_then(time::parse_millis);
         match line["type"].as_str() {
             Some("session_meta") => {
@@ -270,7 +314,7 @@ impl State {
 }
 
 /// Codex counts cached input and cache writes inside `input_tokens`.
-fn tokens(usage: &Value) -> Tokens {
+fn tokens(usage: &Node) -> Tokens {
     let input = count(&usage["input_tokens"]);
     let cache_read = count(&usage["cached_input_tokens"]).min(input);
     let cache_write = count(&usage["cache_write_input_tokens"]).min(input - cache_read);

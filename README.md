@@ -208,9 +208,9 @@ for a minute, or 5 minutes for Claude Code.
 | `tools/list` and the server instructions | under 400 tokens | 300 (1,196 bytes) |
 | `usage_limits` for one agent | under 400 tokens | 83 to 336 |
 | `usage_limits` for `all` | under 600 tokens | 489 |
-| `token_usage`, 7 days of Claude Code | under 500 ms | 690 ms for 435 MiB |
-| 30 days of Claude Code logs | under 5 s | 2.2 s for 2.3 GiB |
-| Memory during that scan | under 64 MB | 18 MB |
+| `token_usage`, 7 days of Claude Code | under 500 ms | 360 ms for 2.9 GiB |
+| 30 days of Claude Code logs | under 5 s | 1.2 s for 9.7 GiB |
+| Memory during that scan | under 64 MB | 93 MB |
 
 Measured on x86-64 Linux with the musl build and logs in the page cache.
 Tokens are counted with `o200k_base`, on the committed fixtures. The memory
