@@ -1,6 +1,7 @@
 //! The command line: `to11y <tool>` runs one tool and prints its result as
-//! one JSON document, and `to11y tools` lists the tools. With no arguments,
-//! to11y is the MCP server instead.
+//! one JSON document, and `to11y tools` lists the tools, seventeen that
+//! answer one question each. With no arguments, to11y is the MCP server
+//! instead, with two tools of its own.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -21,7 +22,7 @@ as a stdio server whose command is `to11y`, with no arguments.
 
 Usage:
   to11y                   Serve MCP on stdin and stdout.
-  to11y tools [--pretty]  List the tools, as MCP's tools/list does.
+  to11y tools [--pretty]  List the tools, and what each one answers.
   to11y <tool> [options]  Run one tool and print its result as JSON.
 
 Options for a tool:
@@ -178,7 +179,7 @@ pub fn run(command: Command, mut env: Env) -> ExitCode {
                 Ok(_) => {}
             }
             env.cli = true;
-            let result = Tools::new(env).call(&tool, &arguments, None);
+            let result = Tools::new(env).call(&tool, &arguments);
             let value: Value = result["content"][0]["text"]
                 .as_str()
                 .and_then(|text| serde_json::from_str(text).ok())

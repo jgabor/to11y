@@ -66,7 +66,7 @@ def to11y(harness, period, now):
         "clientInfo": {"name": "oracle", "version": "0"}}})
     send({"jsonrpc": "2.0", "method": "notifications/initialized"})
     send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-        "name": "token_usage_recent",
+        "name": "token_usage",
         "arguments": {"harness": harness, "period": period}}})
     # The server stops reading at end of input, so stdin stays open until
     # the reply arrives.
