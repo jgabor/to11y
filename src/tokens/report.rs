@@ -18,6 +18,9 @@ use crate::time;
 /// How many projects a breakdown lists before folding the rest.
 const TOP_PROJECTS: usize = 10;
 
+/// Said of a Droid session.
+pub(crate) const DROID_TOTAL: &str = "Droid keeps one total for a session, not one for each model. \
+Models other than the selected one may have used some of it.";
 /// Said of a Claude Code session.
 const RESUMED: &str = "A resumed session includes the history it copied.";
 /// Said of Antigravity's projects.
@@ -348,11 +351,12 @@ fn session_usage(harness: Harness, env: &Env, now: i64) -> Answer {
         Session::Total(total) => {
             out.insert("matched_by".to_owned(), json!(DROID_MATCH));
             out.insert("updated".to_owned(), ago(now, total.updated));
-            out.insert("total".to_owned(), json!(total.tokens.total()));
-            let mut row = channels(harness, &total.tokens, 0);
-            row.remove("requests");
-            put(&mut row, "model", json!(total.model));
-            out.insert("models".to_owned(), json!([row]));
+            let mut tokens = channels(harness, &total.tokens, 0);
+            tokens.remove("requests");
+            put(&mut out, "total", tokens.remove("total").into());
+            out.insert("tokens".to_owned(), tokens.into());
+            put(&mut out, "selected_model", json!(total.model));
+            out.insert("note".to_owned(), json!(DROID_TOTAL));
         }
         Session::Events { events, matched_by } => {
             out.insert("matched_by".to_owned(), json!(matched_by));

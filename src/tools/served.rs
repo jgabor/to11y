@@ -124,15 +124,7 @@ impl Tools {
         let now = self.env.now();
         let mut shared = Map::new();
         if all && by == Some(By::Session) {
-            // Codex took another agent's session for its own.
-            let note = match self.harness(None, client) {
-                Ok(caller) => format!(
-                    "The session asking is in the {} row only. If that row is unavailable, its tokens are unknown, not 0. Every other row is another agent's session.",
-                    caller.name()
-                ),
-                Err(_) => "Which agent is asking isn't known, so don't take any row for the session asking.".to_owned(),
-            };
-            shared.insert("note".to_owned(), json!(note));
+            shared.insert("note".to_owned(), json!(self.asking(client)));
         }
         // A session and a limit window have spans of their own. Agents pass
         // a period with them anyway, so the result says it had no effect.
@@ -158,7 +150,7 @@ impl Tools {
                     let row = self.named(*harness, profile, *show, all);
                     reading_row(row, *harness, profile, reading, now, |snapshot| {
                         let windows = report::window_usage(*harness, &profile.env, now, snapshot);
-                        Map::from_iter([("windows".to_owned(), windows)])
+                        (Map::from_iter([("windows".to_owned(), windows)]), None)
                     })
                 })
                 .collect()
@@ -176,6 +168,35 @@ impl Tools {
                 .collect()
         };
         Ok(gather(rows, all, shared))
+    }
+
+    /// Which row of every agent's sessions is the one asking. Without it,
+    /// Codex took another agent's session for its own.
+    fn asking(&self, client: Option<&str>) -> String {
+        let caller = self.harness(None, client).and_then(|harness| {
+            let (profile, show) = profiles::select(&self.env, harness, None)?;
+            Ok((harness, show.then_some(profile.name)))
+        });
+        let Ok((harness, profile)) = caller else {
+            return "Which agent is asking isn't known, so don't take any row for the session asking.".to_owned();
+        };
+        let name = harness.name();
+        let (row, others) = match profile {
+            Some(profile) => (
+                format!("{name} row of profile {profile}"),
+                "agent's or account's",
+            ),
+            None => (format!("{name} row"), "agent's"),
+        };
+        let guess = match harness {
+            Harness::Droid | Harness::Antigravity => {
+                format!(" That row is {name}'s latest session, which may be another one.")
+            }
+            Harness::ClaudeCode | Harness::Codex => String::new(),
+        };
+        format!(
+            "The session asking is in the {row} only.{guess} If that row is unavailable, its tokens are unknown, not 0. Every other row is another {others} session."
+        )
     }
 
     /// The accounts a call asks about: every one, or the profile named of
@@ -259,14 +280,14 @@ fn parse_by(map: &Map<String, Value>) -> Result<Option<By>, String> {
 }
 
 /// Completes a row with what `body` takes from a reading of the limits, or
-/// with why there is none.
+/// with why there is none. `body` also gives the `shown` of `place`.
 fn reading_row(
     mut row: Map<String, Value>,
     harness: Harness,
     profile: &Profile,
     reading: &Reading,
     now: i64,
-    body: impl FnOnce(&Snapshot) -> Map<String, Value>,
+    body: impl FnOnce(&Snapshot) -> (Map<String, Value>, Option<Vec<usize>>),
 ) -> Answer {
     let Some(snapshot) = &reading.snapshot else {
         let why = reading.failure.as_ref();
@@ -275,11 +296,12 @@ fn reading_row(
         row.insert("message".to_owned(), json!(why.message(harness)));
         return (Value::Object(row), true);
     };
-    let mut body = body(snapshot);
+    let (mut body, shown) = body(snapshot);
     if snapshot.origin == Origin::Saved {
         body.insert("saved_copy".to_owned(), saved_copy(harness, snapshot, now));
     }
-    place(&mut row, body, reading, snapshot, &profile.env, now, true);
+    let shown = shown.as_deref();
+    place(&mut row, body, shown, reading, &profile.env, now, true);
     (Value::Object(row), false)
 }
 
@@ -302,7 +324,13 @@ fn gather(mut rows: Vec<Answer>, all: bool, shared: Map<String, Value>) -> Answe
 /// What `usage_limits` says about one account. `brief` leaves out the
 /// windows that `TIGHTEST` says it does. In a `stale` reading, a bare `1h
 /// 32m` was taken as counted from the reading, so there it says from when.
-fn limits(snapshot: &Snapshot, now: i64, brief: bool, stale: bool) -> Map<String, Value> {
+/// Also gives which windows are listed.
+fn limits(
+    snapshot: &Snapshot,
+    now: i64,
+    brief: bool,
+    stale: bool,
+) -> (Map<String, Value>, Option<Vec<usize>>) {
     let until = |at: i64| {
         let span = time::duration(at - now);
         json!(if stale { span + " from now" } else { span })
@@ -335,14 +363,14 @@ fn limits(snapshot: &Snapshot, now: i64, brief: bool, stale: bool) -> Map<String
             scope.tightest.or_else(own)
         })
         .collect();
-    let windows: Vec<Value> = assessed
+    let (shown, windows): (Vec<usize>, Vec<Value>) = assessed
         .iter()
         .enumerate()
         .filter(|(i, a)| !brief || tightest.contains(i) || a.pace.exhausts_at.is_some())
-        .map(|(_, a)| window(a, until))
-        .collect();
+        .map(|(i, a)| (i, window(a, until)))
+        .unzip();
     out.insert("windows".to_owned(), windows.into());
-    out
+    (out, Some(shown))
 }
 
 /// The models that can't be used, the exhausted window that keeps it so the
@@ -352,12 +380,8 @@ fn block(scope: &Scope, assessed: &[Assessed], until: impl Fn(i64) -> Value) -> 
     // `scope` left agents waiting for every scope to clear. Each is a group
     // of models with limits of its own.
     row.insert("models".to_owned(), json!(scope.name));
-    let by = assessed.iter().find(|a| {
-        (a.window.scope == scope.name || a.window.scope == pace::ALL)
-            && a.pace.verdict == Verdict::Exhausted
-            && (scope.blocked_until.is_none() || a.window.resets_at == scope.blocked_until)
-    });
-    put(&mut row, "by", json!(by.map(|a| &a.window.id)));
+    let by = scope.blocked_by.map(|index| &assessed[index].window.id);
+    put(&mut row, "by", json!(by));
     match scope.blocked_until {
         Some(at) => {
             row.insert("until".to_owned(), json!(time::format(at)));
@@ -546,6 +570,26 @@ mod tests {
     }
 
     #[test]
+    fn a_block_names_the_limit_whose_reset_is_unknown() {
+        let dir = TempDir::new("served-unknown-reset");
+        dir.write(
+            "claude-code.json",
+            r#"{"five_hour": {"utilization": 100, "resets_at": "2026-11-23T15:31:10Z"},
+                "seven_day": {"utilization": 100, "resets_at": null}}"#,
+        );
+        let tools = Tools::new(Env {
+            now: Some(NOW),
+            fixtures: Some(dir.path().to_owned()),
+            ..Env::default()
+        });
+        let (out, _) = ask(&tools, LIMITS, json!({"harness": "claude-code"}));
+        assert_eq!(
+            out["blocked"],
+            json!([{"models": "all", "by": "weekly", "until": "unknown"}])
+        );
+    }
+
+    #[test]
     fn heavy_use_says_when_it_runs_out_and_what_rate_would_last() {
         let mut codex: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/codex.json")).unwrap();
@@ -622,12 +666,13 @@ mod tests {
             assert!(!error, "{out}");
             let rows = out["harnesses"].as_array().unwrap();
             assert_eq!(rows.len(), 4);
-            let key = match by {
-                By::Model | By::Session => "models",
-                By::Project => "projects",
-                By::Window => "windows",
-            };
             for (row, harness) in rows.iter().zip(Harness::ALL) {
+                let key = match by {
+                    By::Session if harness == Harness::Droid => "tokens",
+                    By::Model | By::Session => "models",
+                    By::Project => "projects",
+                    By::Window => "windows",
+                };
                 assert_eq!(row["harness"], harness.name());
                 let own = ask(
                     &tools,
@@ -635,7 +680,7 @@ mod tests {
                     json!({"harness": harness.name(), "by": by.name()}),
                 );
                 assert_eq!(row[key], own.0[key], "{harness:?} by {by:?}");
-                assert!(row[key].is_array(), "{harness:?} by {by:?}: {row}");
+                assert!(!row[key].is_null(), "{harness:?} by {by:?}: {row}");
             }
         }
     }
@@ -688,10 +733,30 @@ mod tests {
         assert_eq!(out["total"], 256_964);
         assert_eq!(out["started"], "1h 31m ago");
         assert!(out.get("period").is_none());
-        let (out, _) = ask(&tools, TOKENS, json!({"harness": "droid", "by": "session"}));
-        assert_eq!(out["matched_by"], "the latest Droid session");
-        assert_eq!(out["models"][0]["model"], "gpt-6.1-sol");
-        assert!(out["models"][0].get("requests").is_none());
+    }
+
+    /// The fixture's session used two models equally. Its settings name the
+    /// one selected last, next to one total.
+    #[test]
+    fn a_droid_session_gives_no_model_the_tokens_of_another() {
+        let (_dir, tools) = log_tools();
+        let (out, error) = ask(&tools, TOKENS, json!({"harness": "droid", "by": "session"}));
+        assert!(!error, "{out}");
+        assert!(out["updated"].is_string());
+        let mut out = out;
+        out.as_object_mut().unwrap().remove("updated");
+        assert_eq!(
+            out,
+            json!({
+                "harness": "droid",
+                "matched_by": "the latest Droid session",
+                "total": 21_600,
+                "tokens": {"input": 600, "cache_read": 18_000, "cache_write": 1400,
+                           "output": 1600, "reasoning": 600},
+                "selected_model": "gpt-6.1-sol",
+                "note": report::DROID_TOTAL,
+            })
+        );
     }
 
     #[test]
@@ -711,8 +776,48 @@ mod tests {
             note(&tools, None, "all"),
             "Which agent is asking isn't known, so don't take any row for the session asking."
         );
+        // Droid and agy name no session, so their row is a guess.
+        assert_eq!(
+            note(&tools, Some("droid"), "all"),
+            "The session asking is in the droid row only. That row is droid's latest session, which may be another one. If that row is unavailable, its tokens are unknown, not 0. Every other row is another agent's session."
+        );
         // On its own, an agent's row has only its own note.
-        assert_eq!(note(&tools, Some("codex-mcp-client"), "droid"), Value::Null);
+        assert_eq!(
+            note(&tools, Some("codex-mcp-client"), "antigravity"),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn with_several_accounts_the_one_asking_is_named() {
+        let (dir, tools) = log_tools();
+        let work = dir.path().join("work");
+        dir.write(
+            "work/sessions/-work-site/other.settings.json",
+            r#"{"model": "gpt-6.1-sol", "tokenUsage": {"inputTokens": 5}}"#,
+        );
+        let tools = Tools::new(Env {
+            profiles: Some(format!("droid:work={}", work.display())),
+            factory_home: Some(work),
+            ..Env::clone(&tools.env)
+        });
+        let arguments = json!({"harness": "all", "by": "session"});
+        let result = tools.serve(TOKENS, &arguments, Some("droid"));
+        let out: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let droids: Vec<&Value> = out["harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["harness"] == "droid")
+            .map(|row| &row["profile"])
+            .collect();
+        assert_eq!(droids, ["default", "work"]);
+        let note = out["note"].as_str().unwrap();
+        assert!(
+            note.starts_with("The session asking is in the droid row of profile work only."),
+            "{note}"
+        );
     }
 
     #[test]
@@ -868,6 +973,54 @@ mod tests {
         assert!(out.get("windows").is_none(), "{out}");
         assert_eq!(out["stale"]["reason"], "sign_in_expired");
         assert!(out["last_known"]["windows"].is_array());
+    }
+
+    /// Codex windows whose length is missing share the id `window`.
+    #[test]
+    fn stale_windows_with_one_name_keep_their_own_resets() {
+        let dir = TempDir::new("served-stale-twins");
+        let tools_at = |name: &str, at: i64| {
+            Tools::new(Env {
+                home: Some(dir.path().join("home")),
+                xdg_cache_home: Some(dir.path().join(name)),
+                fixtures: Some(dir.path().join("fixtures")),
+                now: Some(at),
+                ..Env::default()
+            })
+        };
+        // After two hours the first window has reset and the second hasn't.
+        for (name, used) in [("full", 100), ("half", 50)] {
+            let reading = json!({"rate_limit": {
+                "primary_window": {"used_percent": 100, "reset_after_seconds": 3600},
+                "secondary_window": {"used_percent": used, "reset_after_seconds": 86_400},
+            }});
+            dir.write("fixtures/codex.json", &reading.to_string());
+            ask(&tools_at(name, NOW), LIMITS, json!({"harness": "codex"}));
+            dir.write(
+                "fixtures/codex.json",
+                r#"{"to11y_unavailable": {"kind": "sign_in_expired"}}"#,
+            );
+            let later = tools_at(name, NOW + 2 * 3600);
+            let (served, _) = ask(&later, LIMITS, json!({"harness": "codex"}));
+            let command = later.call("usage_limits", &json!({"harness": "codex"}));
+            let command = command["content"][0]["text"].as_str().unwrap();
+            let command: Value = serde_json::from_str(command).unwrap();
+            for out in [served, command] {
+                let windows = &out["last_known"]["windows"];
+                assert_eq!(windows[0]["reset_passed"], true, "{out}");
+                assert!(windows[1].get("reset_passed").is_none(), "{out}");
+                assert_eq!(windows[1]["depleted_until"].is_string(), used == 100);
+            }
+            // Among all, only the second window is listed, and only when it
+            // doesn't block.
+            let (all, _) = ask(&later, LIMITS, json!({"harness": "all"}));
+            let windows = &all["harnesses"][1]["last_known"]["windows"];
+            let windows = windows.as_array().unwrap();
+            assert_eq!(windows.len(), usize::from(used == 50), "{all}");
+            for window in windows {
+                assert!(window.get("reset_passed").is_none(), "{all}");
+            }
+        }
     }
 
     #[test]
