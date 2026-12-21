@@ -54,9 +54,12 @@ In `usage_limits`:
 
 - `blocked` lists the models that can't be used, the limit that blocks them
   (`by`), and when that ends (`until` and `for`). It is empty when nothing is
-  blocked. A window that has quota left but waits for an exhausted one is
-  `not_exhausted`, and can be used again when that one resets.
-- `credits` is there even when credits are off.
+  blocked, and `"unknown"` when the provider sent no limits to tell by, as in
+  the command `rate_limit_status`. A window that has quota left but waits for
+  an exhausted one is `not_exhausted`, and can be used again when that one
+  resets.
+- `credits` is there even when credits are off. `"enabled": "unknown"` means
+  the provider didn't say whether they are on.
 - A window forecast to run out has `runs_out_at` and `runs_out_in`. One that
   has just started has `"forecast": "too_early"`.
 - With `all`, `windows` has only the tightest limit of each scope that isn't
@@ -71,6 +74,9 @@ to11y their session, so it takes their latest. It guesses for a Codex from
 before 0.123 too, and `matched_by` says so. Droid keeps one total for a
 session, so there `tokens` isn't split by model, and `selected_model` is only
 the one selected.
+
+Without logs, a limit window has no `tokens`, and the result has
+`"unavailable": "no_logs"` next to `windows`.
 
 ## Command line
 

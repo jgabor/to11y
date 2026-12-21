@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Target, Tools, failure, harness_names, known_arguments, parse_period, parse_profile, percent,
-    place, put, result, saved_copy, text,
+    place, put, result, safe_rate, saved_copy, text,
 };
 use crate::cache::Reading;
 use crate::model::{Harness, Origin, Snapshot, Unavailable};
@@ -167,7 +167,7 @@ impl Tools {
                     let row = self.named(*harness, profile, *show, all);
                     reading_row(row, *harness, profile, reading, now, |snapshot| {
                         let windows = report::window_usage(*harness, &profile.env, now, snapshot);
-                        (Map::from_iter([("windows".to_owned(), windows)]), None)
+                        (windows, None)
                     })
                 })
                 .collect()
@@ -362,14 +362,21 @@ fn limits(
         .filter(|scope| scope.blocked)
         .map(|scope| block(scope, &assessed, until))
         .collect();
-    out.insert("blocked".to_owned(), blocked.into());
+    // Without a window to tell by, an empty list would say that nothing is
+    // blocked.
+    let blocked = if scopes.is_empty() {
+        json!("unknown")
+    } else {
+        blocked.into()
+    };
+    out.insert("blocked".to_owned(), blocked);
     let plan = snapshot.plan.as_deref().unwrap_or("not reported");
     out.insert("plan".to_owned(), json!(plan));
     put(&mut out, "tier", json!(snapshot.tier));
     out.insert(
         "credits".to_owned(),
         match &snapshot.credits {
-            Some(credits) => credits.to_json(),
+            Some(credits) => credits.report(),
             None => json!("none reported"),
         },
     );
@@ -450,7 +457,8 @@ fn window(a: &Assessed, until: impl Fn(i64) -> Value) -> Value {
         row.insert("runs_out_in".to_owned(), until(at));
     }
     if a.pace.verdict == Verdict::OverPace {
-        let safe = a.pace.safe_percent_per_hour.map_or(Value::Null, percent);
+        let safe = a.pace.safe_percent_per_hour;
+        let safe = safe.map_or(Value::Null, safe_rate);
         put(&mut row, "safe_percent_per_hour", safe);
     }
     Value::Object(row)
@@ -626,8 +634,87 @@ mod tests {
             assert_eq!(window["verdict"], "over_pace", "{out}");
             assert_eq!(window["runs_out_in"], "4d 11h");
             assert_eq!(window["runs_out_at"], "2026-11-28T01:31:53Z");
-            assert_eq!(window["safe_percent_per_hour"], 0.1);
+            assert_eq!(window["safe_percent_per_hour"], 0.071);
         }
+    }
+
+    /// Two Codex limits, one of them for a model of its own.
+    fn two_codex_limits() -> Value {
+        let window = json!({"used_percent": 60, "limit_window_seconds": 604_800,
+                            "reset_at": NOW + 86_400});
+        json!({"rate_limit": {"primary_window": window},
+               "additional_rate_limits": [
+                   {"limit_name": "Spark", "rate_limit": {"primary_window": window}}]})
+    }
+
+    #[test]
+    fn missing_logs_are_not_zero_tokens() {
+        let (dir, tools) = codex_tools("served-no-logs", two_codex_limits());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let tools = Tools::new(Env {
+            home: Some(home.clone()),
+            ..Env::clone(&tools.env)
+        });
+        let window = |id: &str| json!({"window": id, "used_percent": 60, "started": "6d ago"});
+        for harness in ["codex", "all"] {
+            let arguments = json!({"harness": harness, "by": "window"});
+            let (out, error) = ask(&tools, TOKENS, arguments);
+            assert!(!error, "{out}");
+            let row = if harness == "all" {
+                &out["harnesses"][1]
+            } else {
+                &out
+            };
+            assert_eq!(
+                row["windows"],
+                json!([window("weekly"), window("spark:weekly")])
+            );
+            assert_eq!(row["unavailable"], "no_logs");
+            assert_eq!(row["message"], "No Codex logs in ~/.codex/sessions.");
+        }
+        // Logs that are there and hold no use are 0 tokens.
+        std::fs::create_dir_all(home.join(".codex/sessions")).unwrap();
+        let arguments = json!({"harness": "codex", "by": "window"});
+        let (out, _) = ask(&tools, TOKENS, arguments);
+        assert_eq!(out["windows"][0]["tokens"]["total"], 0);
+        assert!(out["windows"][1]["note"].is_string());
+        assert!(out.get("unavailable").is_none(), "{out}");
+    }
+
+    #[test]
+    fn a_reading_without_windows_never_says_nothing_is_blocked() {
+        let (_dir, tools) = codex_tools(
+            "served-no-windows",
+            json!({"rate_limit": {"allowed": false, "limit_reached": true}}),
+        );
+        for harness in ["codex", "all"] {
+            let (out, error) = ask(&tools, LIMITS, json!({"harness": harness}));
+            assert!(!error, "{out}");
+            let row = if harness == "all" {
+                &out["harnesses"][1]
+            } else {
+                &out
+            };
+            assert_eq!(row["blocked"], "unknown", "{out}");
+            assert_eq!(row["windows"], json!([]));
+        }
+    }
+
+    #[test]
+    fn credits_that_may_be_on_or_off_say_so() {
+        let dir = TempDir::new("served-unknown-credits");
+        dir.write("droid.json", r#"{"limits": {}, "extraUsageAllowed": true}"#);
+        let tools = Tools::new(Env {
+            now: Some(NOW),
+            fixtures: Some(dir.path().to_owned()),
+            ..Env::default()
+        });
+        let (out, _) = ask(&tools, LIMITS, json!({"harness": "droid"}));
+        assert_eq!(out["credits"], json!({"enabled": "unknown"}));
+        let (out, _) = ask(&tools, LIMITS, json!({"harness": "all"}));
+        let droid = &out["harnesses"][2];
+        assert_eq!(droid["credits"], json!({"enabled": "unknown"}));
     }
 
     #[test]

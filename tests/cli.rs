@@ -970,3 +970,81 @@ fn an_expired_sign_in_reports_depletion_before_reset_and_reset_passed_after() {
             .is_none()
     );
 }
+
+/// The committed Codex fixture with 60% used. It resets in 23 days 7 hours.
+fn heavy_codex() -> String {
+    let path = std::path::Path::new(common::FIXTURES).join("codex.json");
+    let mut codex: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    codex["rate_limit"]["primary_window"]["used_percent"] = json!(60);
+    codex.to_string()
+}
+
+#[test]
+fn the_safe_rate_is_one_that_lasts() {
+    let sandbox = Sandbox::new("cli-safe-rate").own_fixtures();
+    sandbox.fixture("codex.json", &heavy_codex());
+    let out = json_line(&run(&sandbox, &["usage_pace", "--harness", "codex"]));
+    // 40% over 559.5 hours is 0.0715.
+    assert_eq!(out["windows"][0]["safe_percent_per_hour"], 0.071);
+}
+
+#[test]
+fn limit_windows_without_logs_have_no_token_counts() {
+    let sandbox = Sandbox::new("cli-no-logs").own_fixtures();
+    sandbox.fixture("codex.json", &heavy_codex());
+    let args = ["token_usage_limit_windows", "--harness", "codex"];
+    let out = run(&sandbox, &args);
+    assert_eq!(out.status.code(), Some(0));
+    let out = json_line(&out);
+    let window = &out["windows"][0];
+    assert_eq!(window["used_percent"], 60);
+    assert_eq!(window["started"], "6d 16h ago");
+    assert!(window.get("tokens").is_none(), "{out}");
+    assert_eq!(out["unavailable"], "no_logs");
+    assert_eq!(out["message"], "No Codex logs in ~/.codex/sessions.");
+    // Logs that are there and hold no use are 0 tokens.
+    std::fs::create_dir_all(sandbox.root().join("home/.codex/sessions")).unwrap();
+    let out = json_line(&run(&sandbox, &args));
+    assert_eq!(out["windows"][0]["tokens"]["total"], 0);
+    assert!(out.get("unavailable").is_none(), "{out}");
+}
+
+#[test]
+fn a_reading_without_windows_leaves_blocks_unknown() {
+    let sandbox = Sandbox::new("cli-no-windows").own_fixtures();
+    // Windows with quota left still say that nothing is blocked.
+    let args = ["rate_limit_status", "--harness", "claude-code"];
+    assert_eq!(json_line(&run(&sandbox, &args))["blocked"], "none");
+    sandbox.fixture(
+        "codex.json",
+        r#"{"rate_limit": {"allowed": false, "limit_reached": true}}"#,
+    );
+    sandbox.fixture("droid.json", r#"{"limits": {}}"#);
+    for harness in ["codex", "droid"] {
+        let out = run(&sandbox, &["rate_limit_status", "--harness", harness]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            json_line(&out),
+            json!({"harness": harness, "blocked": "unknown", "scopes": []})
+        );
+    }
+}
+
+#[test]
+fn credits_say_when_it_is_unknown_whether_they_are_on() {
+    let sandbox = Sandbox::new("cli-unknown-credits").own_fixtures();
+    sandbox.fixture(
+        "droid.json",
+        r#"{"limits": {}, "extraUsageAllowed": true, "extraUsageBalanceCents": 250}"#,
+    );
+    // The second answer comes from the cache.
+    for _ in 0..2 {
+        let args = ["usage_extra_credits", "--harness", "droid"];
+        let out = json_line(&run(&sandbox, &args));
+        assert_eq!(
+            out,
+            json!({"harness": "droid", "credits": {
+                "enabled": "unknown", "balance": {"amount": 2.5, "currency": "USD"}}})
+        );
+    }
+}

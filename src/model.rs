@@ -311,7 +311,18 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Value) {
 }
 
 impl Credits {
-    pub fn to_json(&self) -> Value {
+    /// The form in a result. It says when the provider sent credits but not
+    /// whether they are on, which a missing field would leave open.
+    pub fn report(&self) -> Value {
+        let mut value = self.to_json();
+        if self.enabled.is_none() {
+            value["enabled"] = json!("unknown");
+        }
+        value
+    }
+
+    /// The form kept in the cache file.
+    fn to_json(&self) -> Value {
         let mut map = Map::new();
         put(&mut map, "enabled", json!(self.enabled));
         put(&mut map, "unlimited", json!(self.unlimited));
