@@ -56,6 +56,8 @@ In `usage_limits`:
 
 In `token_usage`, a session and a limit window have their own span. A
 `period` sent with them changes nothing, and `period` in the result says so.
+With `all`, `session` gives the session of each agent, and `note` says which
+one is asking.
 
 ## Command line
 

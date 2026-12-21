@@ -123,6 +123,17 @@ impl Tools {
         let targets = self.asked(who, parse_profile(&map)?, client)?;
         let now = self.env.now();
         let mut shared = Map::new();
+        if all && by == Some(By::Session) {
+            // Codex took another agent's session for its own.
+            let note = match self.harness(None, client) {
+                Ok(caller) => format!(
+                    "The session asking is in the {} row only. If that row is unavailable, its tokens are unknown, not 0. Every other row is another agent's session.",
+                    caller.name()
+                ),
+                Err(_) => "Which agent is asking isn't known, so don't take any row for the session asking.".to_owned(),
+            };
+            shared.insert("note".to_owned(), json!(note));
+        }
         // A session and a limit window have spans of their own. Agents pass
         // a period with them anyway, so the result says it had no effect.
         // Refusing it cost a second call and made no answer better.
@@ -681,6 +692,27 @@ mod tests {
         assert_eq!(out["matched_by"], "the latest Droid session");
         assert_eq!(out["models"][0]["model"], "gpt-6.1-sol");
         assert!(out["models"][0].get("requests").is_none());
+    }
+
+    #[test]
+    fn sessions_of_every_agent_say_which_one_is_asking() {
+        let (_dir, tools) = log_tools();
+        let note = |tools: &Tools, client, harness| {
+            let arguments = json!({"harness": harness, "by": "session"});
+            let result = tools.serve(TOKENS, &arguments, client);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str::<Value>(text).unwrap()["note"].clone()
+        };
+        assert_eq!(
+            note(&tools, Some("codex-mcp-client"), "all"),
+            "The session asking is in the codex row only. If that row is unavailable, its tokens are unknown, not 0. Every other row is another agent's session."
+        );
+        assert_eq!(
+            note(&tools, None, "all"),
+            "Which agent is asking isn't known, so don't take any row for the session asking."
+        );
+        // On its own, an agent's row has only its own note.
+        assert_eq!(note(&tools, Some("codex-mcp-client"), "droid"), Value::Null);
     }
 
     #[test]
