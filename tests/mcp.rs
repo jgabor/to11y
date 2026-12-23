@@ -186,20 +186,25 @@ async fn a_stale_reading_says_its_blocks_are_unknown_and_why() {
         assert!(droid.get("windows").is_none(), "{out}");
         assert_eq!(droid["stale"]["reason"], "sign_in_refused");
         assert_eq!(droid["stale"]["resets_passed"], "some");
-        assert!(
-            droid["stale"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("Sign in to droid again")
-        );
+        let (why, says) = if harness == "all" {
+            (
+                &out["stale_reasons"]["sign_in_refused"],
+                "Sign in to the agent again",
+            )
+        } else {
+            (&droid["stale"]["message"], "Sign in to droid again")
+        };
+        assert!(why.as_str().unwrap().contains(says), "{out}");
         // Only `core` was still blocked by the reading 20 hours ago.
         let last = &droid["last_known"];
         assert_eq!(last["age"], "20h");
-        assert_eq!(
-            last["blocked"],
-            json!([{"models": "core", "by": "core:weekly",
-                    "until": "2026-11-29T01:13:07Z", "for": "4d 14h from now"}])
-        );
+        let core = if harness == "all" {
+            json!({"models": "core", "until": "2026-11-29T01:13:07Z, 4d 14h from now"})
+        } else {
+            json!({"models": "core", "by": "core:weekly",
+                   "until": "2026-11-29T01:13:07Z", "for": "4d 14h from now"})
+        };
+        assert_eq!(last["blocked"], json!([core]));
         let standard = last["windows"]
             .as_array()
             .unwrap()

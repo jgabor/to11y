@@ -380,7 +380,7 @@ impl Tools {
             out.insert("blocked".to_owned(), json!("unknown"));
             out.insert("scopes".to_owned(), unknown(&scopes));
         }
-        place(&mut out, body, None, &reading, &profile.env, now, true);
+        place(&mut out, body, &reading, &profile.env, now, true);
         result(Value::Object(out), false)
     }
 
@@ -481,7 +481,7 @@ impl Tools {
                 if reading.failure.is_some() {
                     out.insert("scopes".to_owned(), unknown(&scopes));
                 }
-                place(&mut out, body, None, reading, &profile.env, now, false);
+                place(&mut out, body, reading, &profile.env, now, false);
                 Value::Object(out)
             })
             .collect();
@@ -954,13 +954,10 @@ fn saved_copy(harness: Harness, snapshot: &Snapshot, now: i64) -> Value {
 
 /// Adds what a reading says, `body`, to a result: as it is when the reading
 /// is current, and under `last_known`, next to `stale`, when it isn't.
-/// `shown` is which of the reading's windows each row of `windows` in the
-/// body is about. `None` is every one, in order. `explain` adds the message
-/// about why.
+/// `explain` adds the message about why.
 fn place(
     out: &mut Map<String, Value>,
     mut body: Map<String, Value>,
-    shown: Option<&[usize]>,
     reading: &Reading,
     env: &Env,
     now: i64,
@@ -972,7 +969,7 @@ fn place(
     let harness = snapshot.harness;
     let age = time::duration(now - snapshot.fetched_at);
     let (_, scopes) = pace::assess(&snapshot.windows, now);
-    annotate_stale_body(&mut body, shown, &snapshot.windows, &scopes, now);
+    annotate_stale_body(&mut body, &snapshot.windows, &scopes, now);
     let activity = tokens::local_activity_since(harness, env, snapshot.fetched_at, now);
     out.insert(
         "stale".to_owned(),
@@ -1051,17 +1048,12 @@ fn resets_passed_summary(windows: &[Window], now: i64) -> Option<&'static str> {
 /// since two windows can have the same id.
 fn annotate_stale_body(
     body: &mut Map<String, Value>,
-    shown: Option<&[usize]>,
     windows: &[Window],
     scopes: &[Scope],
     now: i64,
 ) {
     if let Some(Value::Array(rows)) = body.get_mut("windows") {
-        let about: Vec<&Window> = match shown {
-            Some(shown) => shown.iter().map(|&index| &windows[index]).collect(),
-            None => windows.iter().collect(),
-        };
-        for (row, window) in rows.iter_mut().zip(about) {
+        for (row, window) in rows.iter_mut().zip(windows) {
             let Some(map) = row.as_object_mut() else {
                 continue;
             };
