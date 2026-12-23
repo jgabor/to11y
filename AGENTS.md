@@ -77,7 +77,8 @@ budgets.
   `SecKeychainGetStatus` and `SessionGetInfo`, are allowed, and `find`
   asks them first.
 - Every MCP session pays for the tool definitions, the server
-  instructions, and each result. Keep them short.
+  instructions, and each result. Keep them short: the budget is 500 tokens,
+  tested as 1,500 bytes. Never add to the test's list of results over it.
 - Server mode: only MCP messages go to stdout, one per line. Command line:
   one JSON document on stdout. Logs and usage errors go to stderr.
 - `TO11Y_NOW`, `TO11Y_FIXTURES`, `TO11Y_SECURITY`, and
