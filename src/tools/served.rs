@@ -506,7 +506,74 @@ mod tests {
         }
         assert!(!exists("usage_pace") && !exists("token_usage_sources"));
         let size = list.to_string().len() + INSTRUCTIONS.len();
-        assert!(size < 1_500, "{size} bytes");
+        assert!(size <= MOST_BYTES, "{size} bytes");
+    }
+
+    /// The README's budget of 500 tokens, for the definitions and for each
+    /// result.
+    const MOST_BYTES: usize = 1_500;
+    /// Results over the budget. Take one off when it fits, and add none.
+    const OVER_BUDGET: [&str; 6] = [
+        "current usage_limits all",
+        "current token_usage all session",
+        "current token_usage all window",
+        "stale usage_limits all",
+        "stale token_usage all session",
+        "stale token_usage all window",
+    ];
+
+    #[test]
+    fn every_result_fits_the_budget_unless_listed_as_over_it() {
+        let dir = TempDir::new("served-budget");
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let home = dir.copy(&std::path::Path::new(fixtures).join("logs/home"), "home");
+        let tools_at = |now: i64| {
+            Tools::new(Env {
+                home: Some(home.clone()),
+                xdg_cache_home: Some(dir.path().join("cache")),
+                fixtures: Some(dir.path().join("fixtures")),
+                claude_session_id: Some("planted-session-claude".to_owned()),
+                cwd: Some("/work/app".into()),
+                started: Some(NOW - 4800),
+                now: Some(now),
+                ..Env::default()
+            })
+        };
+        let fixture = |harness: Harness| format!("fixtures/{}.json", harness.name());
+        for harness in Harness::ALL {
+            let from = std::path::Path::new(fixtures).join(format!("{}.json", harness.name()));
+            dir.write(&fixture(harness), &std::fs::read_to_string(from).unwrap());
+        }
+        let mut over = Vec::new();
+        let mut check = |age: &str, tools: &Tools| {
+            for harness in Harness::ALL.iter().map(|h| h.name()).chain([ALL]) {
+                let limits = json!({"harness": harness});
+                let mut calls = vec![(format!("{LIMITS} {harness}"), LIMITS, limits)];
+                let totals = json!({"harness": harness, "period": "30d"});
+                calls.push((format!("{TOKENS} {harness}"), TOKENS, totals));
+                for by in By::ALL.map(By::name) {
+                    let arguments = json!({"harness": harness, "period": "30d", "by": by});
+                    calls.push((format!("{TOKENS} {harness} {by}"), TOKENS, arguments));
+                }
+                for (name, tool, arguments) in calls {
+                    let (out, _) = ask(tools, tool, arguments);
+                    if out.to_string().len() > MOST_BYTES {
+                        over.push(format!("{age} {name}"));
+                    }
+                }
+            }
+        };
+        check("current", &tools_at(NOW));
+        for harness in Harness::ALL {
+            let expired = r#"{"to11y_unavailable": {"kind": "sign_in_expired"}}"#;
+            dir.write(&fixture(harness), expired);
+        }
+        let later = tools_at(NOW + 3600);
+        let (out, _) = ask(&later, LIMITS, json!({"harness": ALL}));
+        let rows = out["harnesses"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["stale"].is_object()), "{out}");
+        check("stale", &later);
+        assert_eq!(over, OVER_BUDGET);
     }
 
     #[test]

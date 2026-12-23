@@ -202,20 +202,22 @@ for a minute, or 5 minutes for Claude Code.
 
 | Metric | Budget | Measured |
 |---|---|---|
-| Handshake, including process start | under 10 ms | 0.1 ms |
-| Binary | under 5 MB | 4.2 MB |
-| Memory after `usage_limits` for `all` | under 10 MB | 2.2 MB |
-| `tools/list` and the server instructions | under 400 tokens | 300 (1,196 bytes) |
-| `usage_limits` for one agent | under 400 tokens | 83 to 336 |
-| `usage_limits` for `all` | under 600 tokens | 489 |
-| `token_usage`, 7 days of Claude Code | under 500 ms | 360 ms for 2.9 GiB |
-| 30 days of Claude Code logs | under 5 s | 1.2 s for 9.7 GiB |
-| Memory during that scan | under 64 MB | 93 MB |
+| Tokens in the tool definitions, or in any one result | 500 | 300 in the definitions, **up to 880 in a result** |
+| Time for any answer, up to 7 days of logs | 500 ms | 386 ms for 3.2 GiB |
+| Binary | 5 MB | 4.2 MB |
+| Memory when idle | 10 MB | 3.8 MB |
+| Peak memory | 64 MB | **94 MB** for 30 days, 10.4 GiB |
 
-Measured on x86-64 Linux with the musl build and logs in the page cache.
-Tokens are counted with `o200k_base`, on the committed fixtures. The memory
-after `usage_limits` is from fixtures too, so without connections to
-providers. Startup reads no files and makes no connections.
+Bold is over budget. Measured on x86-64 Linux with the musl build. The time
+is for logs in the page cache, and leaves out waiting for providers and for
+`agy`. Memory when idle is after `usage_limits` for `all`, with connections to
+providers.
+
+Tokens are counted with `o200k_base` on the committed fixtures, which have
+four agents with one account each. More accounts, models, or projects make a
+result longer. A test holds the definitions and each result to 1,500 bytes,
+about 500 tokens, and lists the results still over that. All of those are for
+`all`: `usage_limits`, and `token_usage` by session and by window.
 
 `just eval-tools` asks Claude Haiku the questions a person would, over MCP
 and on fixtures, and grades the answers. Name two debug builds to compare
