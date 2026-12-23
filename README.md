@@ -62,10 +62,19 @@ In `usage_limits`:
   the provider didn't say whether they are on.
 - A window forecast to run out has `runs_out_at` and `runs_out_in`. One that
   has just started has `"forecast": "too_early"`.
-- With `all`, `windows` has only the tightest limit of each scope that isn't
-  blocked, and limits forecast to run out.
+- With `all`, each row says less. `windows` has only the tightest limit of
+  each scope that isn't blocked, and limits forecast to run out. `resets`,
+  `runs_out`, and `until` each hold a date and the time left, such as
+  `2026-11-30T09:59:59Z, 6d 19h from now`. Credits that are off with none
+  left are `"off"`, and a plan the provider didn't report is left out.
 
-In `token_usage`, a session and a limit window have their own span. A
+In `token_usage`, tokens are split into input, cache, and output for one
+agent. With `all`, only the totals without `by` are split, and every other
+row has just its total. Of many models or projects, one agent's result lists
+the 5 largest, and a row of `all` up to 3. The rest are one row, such as
+`4 others`.
+
+A session and a limit window have their own span. A
 `period` sent with them changes nothing, and `period` in the result says so.
 With `all`, `session` gives the session of each agent, and `note` says which
 row is the one asking. Codex names its session in each call, and one with no
@@ -76,7 +85,9 @@ session, so there `tokens` isn't split by model, and `selected_model` is only
 the one selected.
 
 Without logs, a limit window has no `tokens`, and the result has
-`"unavailable": "no_logs"` next to `windows`.
+`"unavailable": "no_logs"` next to `windows`. With `all`, only the limit
+windows that are running are listed, and one that no model in the logs matched
+has `"tokens": "unknown"`.
 
 ## Command line
 
@@ -145,7 +156,11 @@ the tokens by limit window are still answered, and the result says so. Read
   `"blocked": "unknown"`. The command `rate_limit_status` does too, with
   `"blocked": null` for each scope, and `usage_limits_all_harnesses` gives
   the scopes of each stale harness that way.
-- With `all`, each harness has its own `stale` and `last_known`.
+- With `all`, each harness has its own `stale` and `last_known`. In the MCP
+  tools, `stale` then has only the `reason`, which `stale_reasons` explains
+  once for all of them, and `resets_passed` and `local_activity_since` only
+  when some resets have passed or there was activity. The reasons
+  `unsupported` and `failed` keep a `message` in their row.
 - `stale` adds `resets_passed` (`"none"`, `"some"`, or `"all"`) when the
   older reading had windows with reset times, and `local_activity_since`
   (`true` or `false`) when the profile has readable local logs. Local logs
@@ -202,7 +217,7 @@ for a minute, or 5 minutes for Claude Code.
 
 | Metric | Budget | Measured |
 |---|---|---|
-| Tokens in the tool definitions, or in any one result | 500 | 300 in the definitions, **up to 880 in a result** |
+| Tokens in the tool definitions, or in any one result | 500 | 300 in the definitions, up to 472 in a result |
 | Time for any answer, up to 7 days of logs | 500 ms | 386 ms for 3.2 GiB |
 | Binary | 5 MB | 4.2 MB |
 | Memory when idle | 10 MB | 3.8 MB |
@@ -214,10 +229,10 @@ is for logs in the page cache, and leaves out waiting for providers and for
 providers.
 
 Tokens are counted with `o200k_base` on the committed fixtures, which have
-four agents with one account each. More accounts, models, or projects make a
-result longer. A test holds the definitions and each result to 1,500 bytes,
-about 500 tokens, and lists the results still over that. All of those are for
-`all`: `usage_limits`, and `token_usage` by session and by window.
+four agents with one account each, and with logs of 12 more models and
+projects for each agent. A test holds the definitions and each result to 1,500
+bytes, about 500 tokens. More accounts still make a result for `all` longer:
+`usage_limits` took 701 tokens for six accounts, three of them stale.
 
 `just eval-tools` asks Claude Haiku the questions a person would, over MCP
 and on fixtures, and grades the answers. Name two debug builds to compare

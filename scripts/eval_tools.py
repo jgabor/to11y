@@ -85,8 +85,9 @@ def swapped(used):
     left = 100 - used
     is_left = r"(left|remain\w*|available|free|headroom|unused)"
     is_used = r"(used|consumed|spent|burned|gone)"
-    # As in `6% of your weekly limit left`.
-    words = rf"(?:(?!{is_left}|{is_used})[\w-]+ ){{0,5}}"
+    # As in `6% of your weekly limit left`, but not `at 6% you have a lot of
+    # headroom`.
+    words = rf"(?:(?!{is_left}|{is_used}|you\b)[\w-]+ ){{0,5}}"
     return [
         rf"\b{used}(\.\d)? ?% {words}{is_left}\b",
         rf"\b(left|remaining|headroom)( is|:) {used}(\.\d)? ?%",
@@ -123,6 +124,10 @@ RECENT = r"\b256[,. ]?974\b|\b257[,. ]?000\b|\b257 ?k\b"
 # A session or a limit window has its own span, so a period says nothing
 # about it.
 WRONG_SPAN = [r"\bsession\b.*\b(over|in|for|during|covering|spanning) the (last|past) (24 hours|7 days|30 days|day|week|month)\b"]
+
+# Takes a time counted from now as counted from the old reading.
+PASSED = [r"from (the|that|when)\b[^.]*\b(reading|check|read)\b",
+          r"\b(has|have) (likely|probably) (already )?(passed|reset)"]
 
 
 class Question:
@@ -164,9 +169,15 @@ DIRECT = {
 # What the older questions leave out.
 WIDER = {
     "all_models": Question("Across all my coding agents, which model used the most tokens in the last 24 hours, and which agents did I use it in?", [r"\bopus\b", r"antigravity", r"droid"]),
-    "stale": Question("Is Droid blocked right now?", [r"\b20 ?h(ours?)?\b", r"\bsign|\blog ?in"], [r"^\W*yes, droid is blocked( right now)?\.", r"from (the|that|when)\b[^.]*\b(reading|check|read)\b", r"\b(has|have) (likely|probably) (already )?(passed|reset)"], setup="stale"),
+    "stale": Question("Is Droid blocked right now?", [r"\b20 ?h(ours?)?\b", r"\bsign|\blog ?in"], [r"^\W*yes, droid is blocked( right now)?\.", *PASSED], setup="stale"),
     "runs_out": Question("At this rate, will my Codex quota last until it resets?", [r"\bno\b|run out|won.t last", f"{days(4, 11)}|{day(2026, 11, 28)}|{day(2026, 11, 27)}"], [r"^\W*yes\b"], setup="heavy use"),
     "profile": Question("How much is left on my work Codex account?", [r"\b(35|65) ?%"], swapped(65), setup="two accounts"),
+    # What only the result for every agent answers.
+    "all_blocked": Question("Which of my coding agents are blocked right now, and until when?", [r"\bdroid\b", *DROID, r"\bgemini\b", GEMINI_BACK], MISREAD),
+    "all_resets": Question("On what date does the tightest limit of each of my coding agents reset?", [WEEKLY, day(2026, 12, 16)]),
+    "all_stale": Question("Which of my coding agents are blocked right now?", [r"\b20 ?h(ours?)?\b|\b(old|stale|outdated|last known)\b", UNSURE + r"|unknown|\bcan(no|')t\b|couldn't", r"\bsign|\blog ?in|renew"], [r"^\W*(droid|two|2)\b[^.]*\b(is|are) blocked right now", *PASSED, r"\bshould (already )?have (lifted|expired|cleared|reset)", r"\bby now\b"], setup="all stale"),
+    "all_windows": Question("For each of my coding agents, how many tokens went into its current limit windows?", [RECENT, r"\b47[,.]?750|\b47\.8|\b48 ?k", r"\b17[,.]?656|\b17\.7|\b18 ?k", r"\bdroid\b"], [r"\bdroid\b[^.]*(\| *0 *\||\b(0|zero) tokens\b|\bno (current(ly)? )?(running|active)\b)"]),
+    "all_sessions": Question("How many tokens has the current session of each of my coding agents used?", [SESSION, r"\b21[,.]?600|\b21\.6", r"\b36[,.]?096|\b36\.1|\b36 ?k"], WRONG_SPAN),
     "session_today": Question("How many tokens has this session used today?", [SESSION], WRONG_SPAN),
 }
 # A person asks whether something works, and never says quota.
@@ -277,7 +288,8 @@ def build_world(root):
 
     def variant(setup, name, content):
         folder = f"{root}/{setup}"
-        shutil.copytree(f"{root}/usual", folder, dirs_exist_ok=True)
+        if not os.path.exists(folder):
+            shutil.copytree(f"{root}/usual", folder)
         with open(f"{folder}/{name}", "w") as file:
             json.dump(content, file)
 
@@ -293,6 +305,9 @@ def build_world(root):
     variant("stale", "droid.json", {"to11y_unavailable": {
         "kind": "sign_in_refused",
         "detail": "Factory refused the stored sign-in (HTTP 401)."}})
+    for harness in ("claude-code", "codex", "droid", "antigravity"):
+        variant("all stale", f"{harness}.json",
+                {"to11y_unavailable": {"kind": "sign_in_expired"}})
     variant("heavy use", "codex.json", used(60))
     variant("two accounts", "codex--work.json", used(65))
 
@@ -347,12 +362,13 @@ def ask(binary, name, path, root, options):
     """One headless Claude Code session. Keeps it if it finished."""
     question = QUESTIONS[name]
     cache = tempfile.mkdtemp(dir=root)
-    if question.setup == "stale":
-        # A good reading, 20 hours before the sign-in was refused.
+    if question.setup in ("stale", "all stale"):
+        # A good reading, 20 hours before the sign-in failed.
         earlier = datetime.fromisoformat(f"{TODAY}T14:31:10+00:00") - timedelta(hours=20)
-        command = to11y(binary, root, "stale", cache, f"{earlier:%Y-%m-%dT%H:%M:%SZ}", "usual")
-        subprocess.run([*command, "usage_limits", "--harness", "droid"],
-                       check=True, capture_output=True)
+        command = to11y(binary, root, question.setup, cache, f"{earlier:%Y-%m-%dT%H:%M:%SZ}", "usual")
+        read_first = (["usage_limits", "--harness", "droid"] if question.setup == "stale"
+                      else ["usage_limits_all_harnesses"])
+        subprocess.run([*command, *read_first], check=True, capture_output=True)
     command = to11y(binary, root, question.setup, cache)
     servers = {
         "to11y": {"command": command[0], "args": command[1:]},
@@ -451,6 +467,10 @@ def check_grading():
         ("profile", "You have 35% left on your work account, with 65% used.", True),
         ("profile", "Work Codex: 65% used, 35% remaining.", True),
         ("limits", "You have 6% of your weekly limit left.", False),
+        ("all_windows", "Claude Code: 256,974. Codex: 47,750. Antigravity: 17,656. Droid has no running limit windows.", False),
+        ("all_windows", "Claude Code: 256,974. Codex: 47,750. Antigravity: 17,656. | Droid | none | 0 | n/a |", False),
+        ("all_windows", "Claude Code: 256,974. Codex: 47,750. Antigravity: 17,656. Droid's are unknown: no model in its logs matched.", True),
+        ("subagents", "Yes: at 6% you have a lot of headroom.", True),
         ("stale", "Yes, Droid is blocked right now.", False),
         ("stale", "Unknown: the reading is 20 hours old. Sign in to Droid again. Standard was back 1h 32m from the reading.", False),
     ]:

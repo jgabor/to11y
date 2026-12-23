@@ -6,16 +6,17 @@
 use serde_json::{Map, Value, json};
 
 use super::{
-    Target, Tools, failure, harness_names, known_arguments, parse_period, parse_profile, percent,
-    place, put, result, safe_rate, saved_copy, text,
+    Target, Tools, failure, harness_names, known_arguments, last_known, parse_period,
+    parse_profile, percent, place, put, resets_passed_summary, result, safe_rate, saved_copy, text,
 };
 use crate::cache::Reading;
-use crate::model::{Harness, Origin, Snapshot, Unavailable};
+use crate::env::Env;
+use crate::model::{Credits, Harness, Origin, Snapshot, Unavailable};
 use crate::pace::{self, Assessed, Scope, Verdict};
 use crate::profiles::{self, Profile};
 use crate::time;
-use crate::tokens::report::{self, Answer, By};
-use crate::tokens::{Period, codex};
+use crate::tokens::report::{self, Answer, By, Detail};
+use crate::tokens::{Period, codex, local_activity_since};
 
 const LIMITS: &str = "usage_limits";
 const TOKENS: &str = "token_usage";
@@ -25,6 +26,14 @@ const ALL: &str = "all";
 /// Said of every agent's limits together.
 const TIGHTEST: &str = "windows lists only the tightest limit of each scope that isn't blocked, \
 and limits forecast to run out. Name one harness to see all of its limits.";
+/// Said of every agent's tokens together, by model and by project.
+const TOTALS: &str = "Name one harness for more rows, and for input, cache, and output tokens.";
+/// Said of tokens by limit window.
+const LOCAL: &str = "Tokens are from this machine's logs only. used_percent also counts other \
+devices and the web.";
+/// Said next to `LOCAL` of every agent's.
+const RUNNING: &str = "Only running limits are listed. unknown means no model in the logs matched \
+the limit. Name one harness for the rest.";
 
 /// What the MCP client may show the agent before it looks at any tool. With
 /// tool search, this and the tool names are all it sees, so it says which
@@ -99,22 +108,27 @@ impl Tools {
         let all = matches!(who, Who::All);
         let targets = self.asked(who, parse_profile(&map)?, client)?;
         let now = self.env.now();
-        let rows = self
-            .readings(targets, now)
+        let readings = self.readings(targets, now);
+        let rows = readings
             .iter()
             .map(|((harness, profile, show), reading)| {
                 let mut row = self.named(*harness, profile, *show, all);
                 if reading.snapshot.is_some() && reading.failure.is_some() {
                     row.insert("blocked".to_owned(), json!("unknown"));
                 }
-                reading_row(row, *harness, profile, reading, now, |snapshot| {
-                    limits(snapshot, now, all, reading.failure.is_some())
+                reading_row(row, *harness, profile, reading, now, all, |snapshot| {
+                    if all {
+                        brief_limits(snapshot, now)
+                    } else {
+                        limits(snapshot, now, reading.failure.is_some())
+                    }
                 })
             })
             .collect();
         let mut shared = Map::new();
         if all {
             shared.insert("note".to_owned(), json!(TIGHTEST));
+            put(&mut shared, "stale_reasons", stale_reasons(&readings));
         }
         Ok(gather(rows, all, shared))
     }
@@ -132,6 +146,11 @@ impl Tools {
         let by = parse_by(&map)?;
         let asked_period = parse_period(&map)?;
         let targets = self.asked(who, parse_profile(&map)?, client)?;
+        let detail = if all {
+            Detail::among(targets.len(), by)
+        } else {
+            Detail::ONE
+        };
         let now = self.env.now();
         // Another client's ids aren't Codex's, whatever they are called.
         let codex_id = match self.harness(None, client) {
@@ -139,10 +158,14 @@ impl Tools {
             _ => None,
         };
         let mut shared = Map::new();
-        if all && by == Some(By::Session) {
-            let note = self.asking(client, codex_id.is_some());
-            shared.insert("note".to_owned(), json!(note));
-        }
+        let note = match by {
+            Some(By::Session) if all => json!(self.asking(client, codex_id.is_some())),
+            Some(By::Model | By::Project) if all => json!(TOTALS),
+            Some(By::Window) if all => json!(format!("{LOCAL} {RUNNING}")),
+            Some(By::Window) => json!(LOCAL),
+            _ => Value::Null,
+        };
+        put(&mut shared, "note", note);
         // A session and a limit window have spans of their own. Agents pass
         // a period with them anyway, so the result says it had no effect.
         // Refusing it cost a second call and made no answer better.
@@ -157,17 +180,21 @@ impl Tools {
         };
         put(&mut shared, "period", period);
         let rows: Vec<Answer> = if by == Some(By::Window) {
-            shared.insert(
-                "note".to_owned(),
-                json!("Tokens are from this machine's logs only. used_percent also counts other devices and the web."),
-            );
-            self.readings(targets, now)
+            let readings = self.readings(targets, now);
+            if all {
+                put(&mut shared, "stale_reasons", stale_reasons(&readings));
+            }
+            readings
                 .iter()
                 .map(|((harness, profile, show), reading)| {
                     let row = self.named(*harness, profile, *show, all);
-                    reading_row(row, *harness, profile, reading, now, |snapshot| {
-                        let windows = report::window_usage(*harness, &profile.env, now, snapshot);
-                        (windows, None)
+                    reading_row(row, *harness, profile, reading, now, all, |snapshot| {
+                        let usage = if all {
+                            report::brief_window_usage
+                        } else {
+                            report::window_usage
+                        };
+                        usage(*harness, &profile.env, now, snapshot)
                     })
                 })
                 .collect()
@@ -177,7 +204,7 @@ impl Tools {
                 .map(|(harness, profile, show)| {
                     let mut row = self.named(*harness, profile, *show, all);
                     let (usage, is_error) =
-                        report::usage(*harness, &profile.env, now, span, by, codex_id);
+                        report::usage(*harness, &profile.env, now, span, by, codex_id, detail);
                     if let Value::Object(usage) = usage {
                         row.extend(usage);
                     }
@@ -300,14 +327,15 @@ fn parse_by(map: &Map<String, Value>) -> Result<Option<By>, String> {
 }
 
 /// Completes a row with what `body` takes from a reading of the limits, or
-/// with why there is none. `body` also gives the `shown` of `place`.
+/// with why there is none. `brief` is for one of several rows.
 fn reading_row(
     mut row: Map<String, Value>,
     harness: Harness,
     profile: &Profile,
     reading: &Reading,
     now: i64,
-    body: impl FnOnce(&Snapshot) -> (Map<String, Value>, Option<Vec<usize>>),
+    brief: bool,
+    body: impl FnOnce(&Snapshot) -> Map<String, Value>,
 ) -> Answer {
     let Some(snapshot) = &reading.snapshot else {
         let why = reading.failure.as_ref();
@@ -316,13 +344,81 @@ fn reading_row(
         row.insert("message".to_owned(), json!(why.message(harness)));
         return (Value::Object(row), true);
     };
-    let (mut body, shown) = body(snapshot);
+    let mut body = body(snapshot);
     if snapshot.origin == Origin::Saved {
-        body.insert("saved_copy".to_owned(), saved_copy(harness, snapshot, now));
+        let mut saved = saved_copy(harness, snapshot, now);
+        if brief && let Value::Object(saved) = &mut saved {
+            saved.remove("message");
+        }
+        body.insert("saved_copy".to_owned(), saved);
     }
-    let shown = shown.as_deref();
-    place(&mut row, body, shown, reading, &profile.env, now, true);
+    match &reading.failure {
+        Some(why) if brief => place_brief(&mut row, body, why, snapshot, &profile.env, now),
+        _ => place(&mut row, body, reading, &profile.env, now, true),
+    }
     (Value::Object(row), false)
+}
+
+/// `place` for one of several stale rows. `stale` says only what sets the
+/// row apart: `stale_reasons` explains the reason, `last_known` has the age,
+/// and resets and activity are there only when there were any.
+fn place_brief(
+    row: &mut Map<String, Value>,
+    body: Map<String, Value>,
+    why: &Unavailable,
+    snapshot: &Snapshot,
+    env: &Env,
+    now: i64,
+) {
+    let mut stale = Map::new();
+    stale.insert("reason".to_owned(), json!(why.kind()));
+    if reason(why).is_none() {
+        stale.insert("message".to_owned(), json!(why.message(snapshot.harness)));
+    }
+    if let Some(passed @ ("some" | "all")) = resets_passed_summary(&snapshot.windows, now) {
+        stale.insert("resets_passed".to_owned(), json!(passed));
+    }
+    if local_activity_since(snapshot.harness, env, snapshot.fetched_at, now) == Some(true) {
+        stale.insert("local_activity_since".to_owned(), json!(true));
+    }
+    row.insert("stale".to_owned(), stale.into());
+    let age = time::duration(now - snapshot.fetched_at);
+    row.insert("last_known".to_owned(), last_known(age, body));
+}
+
+/// What a reason for a stale reading means for any agent, or `None` when
+/// each case needs a message of its own.
+fn reason(why: &Unavailable) -> Option<&'static str> {
+    match why {
+        Unavailable::NotInstalled => Some("The agent isn't set up on this machine."),
+        Unavailable::NotSignedIn => Some("The agent has no stored sign-in."),
+        Unavailable::SignInExpired => Some("The sign-in has expired. Using the agent renews it."),
+        Unavailable::SignInRefused(_) => {
+            Some("The sign-in was refused. Sign in to the agent again.")
+        }
+        Unavailable::KeyringLocked => {
+            Some("The system keyring is locked. Unlock it, then ask again.")
+        }
+        Unavailable::KeyringMissing => {
+            Some("No Secret Service is running, so the keyring can't be read.")
+        }
+        Unavailable::Unsupported(_) | Unavailable::Failed(_) => None,
+    }
+}
+
+/// The reasons that stale rows give, each explained once.
+fn stale_reasons(readings: &[(Target, Reading)]) -> Value {
+    let reasons: Map<String, Value> = readings
+        .iter()
+        .filter(|(_, reading)| reading.snapshot.is_some())
+        .filter_map(|(_, reading)| reading.failure.as_ref())
+        .filter_map(|why| Some((why.kind().to_owned(), json!(reason(why)?))))
+        .collect();
+    if reasons.is_empty() {
+        Value::Null
+    } else {
+        reasons.into()
+    }
 }
 
 /// One agent's row as the result, or every agent's under `harnesses`, with
@@ -341,35 +437,14 @@ fn gather(mut rows: Vec<Answer>, all: bool, shared: Map<String, Value>) -> Answe
     (Value::Object(out), false)
 }
 
-/// What `usage_limits` says about one account. `brief` leaves out the
-/// windows that `TIGHTEST` says it does. In a `stale` reading, a bare `1h
-/// 32m` was taken as counted from the reading, so there it says from when.
-/// Also gives which windows are listed.
-fn limits(
-    snapshot: &Snapshot,
-    now: i64,
-    brief: bool,
-    stale: bool,
-) -> (Map<String, Value>, Option<Vec<usize>>) {
-    let until = |at: i64| {
-        let span = time::duration(at - now);
-        json!(if stale { span + " from now" } else { span })
-    };
+/// What `usage_limits` says about one account. In a `stale` reading, a bare
+/// `1h 32m` was taken as counted from the reading, so there it says from
+/// when.
+fn limits(snapshot: &Snapshot, now: i64, stale: bool) -> Map<String, Value> {
+    let times = Times::Apart { now, stale };
     let (assessed, scopes) = pace::assess(&snapshot.windows, now);
     let mut out = Map::new();
-    let blocked: Vec<Value> = scopes
-        .iter()
-        .filter(|scope| scope.blocked)
-        .map(|scope| block(scope, &assessed, until))
-        .collect();
-    // Without a window to tell by, an empty list would say that nothing is
-    // blocked.
-    let blocked = if scopes.is_empty() {
-        json!("unknown")
-    } else {
-        blocked.into()
-    };
-    out.insert("blocked".to_owned(), blocked);
+    out.insert("blocked".to_owned(), blocks(&scopes, &assessed, times));
     let plan = snapshot.plan.as_deref().unwrap_or("not reported");
     out.insert("plan".to_owned(), json!(plan));
     put(&mut out, "tier", json!(snapshot.tier));
@@ -377,6 +452,26 @@ fn limits(
         "credits".to_owned(),
         match &snapshot.credits {
             Some(credits) => credits.report(),
+            None => json!("none reported"),
+        },
+    );
+    let windows: Vec<Value> = assessed.iter().map(|a| window(a, times)).collect();
+    out.insert("windows".to_owned(), windows.into());
+    out
+}
+
+/// What `usage_limits` says about one of several accounts: what is blocked,
+/// the windows that `TIGHTEST` says it lists, and the plan and credits.
+fn brief_limits(snapshot: &Snapshot, now: i64) -> Map<String, Value> {
+    let times = Times::Together { now };
+    let (assessed, scopes) = pace::assess(&snapshot.windows, now);
+    let mut out = Map::new();
+    out.insert("blocked".to_owned(), blocks(&scopes, &assessed, times));
+    put(&mut out, "plan", json!(snapshot.plan));
+    out.insert(
+        "credits".to_owned(),
+        match &snapshot.credits {
+            Some(credits) => brief_credits(credits),
             None => json!("none reported"),
         },
     );
@@ -390,30 +485,98 @@ fn limits(
             scope.tightest.or_else(own)
         })
         .collect();
-    let (shown, windows): (Vec<usize>, Vec<Value>) = assessed
+    let windows: Vec<Value> = assessed
         .iter()
+        .zip(&snapshot.windows)
         .enumerate()
-        .filter(|(i, a)| !brief || tightest.contains(i) || a.pace.exhausts_at.is_some())
-        .map(|(i, a)| (i, window(a, until)))
-        .unzip();
+        .filter(|(i, (a, _))| tightest.contains(i) || a.pace.exhausts_at.is_some())
+        .map(|(_, (a, read))| {
+            let mut row = brief_window(a, times);
+            if read.reset_passed(now) {
+                row.insert("reset_passed".to_owned(), json!(true));
+            }
+            Value::Object(row)
+        })
+        .collect();
     out.insert("windows".to_owned(), windows.into());
-    (out, Some(shown))
+    out
+}
+
+/// `off` when credits are off and none are left, and the whole report
+/// otherwise.
+fn brief_credits(credits: &Credits) -> Value {
+    let left = credits.balance.as_ref().is_some_and(|b| b.amount > 0.0);
+    if credits.enabled == Some(false) && !left {
+        json!("off")
+    } else {
+        credits.report()
+    }
+}
+
+/// How a result gives a time to come.
+#[derive(Clone, Copy)]
+enum Times {
+    /// As a date, and as the time left in a field of its own.
+    Apart { now: i64, stale: bool },
+    /// As both in one field, which takes less room.
+    Together { now: i64 },
+}
+
+impl Times {
+    /// Adds `at` to `row`, under the first two of `names` or the last.
+    fn put(self, row: &mut Map<String, Value>, names: [&str; 3], at: i64) {
+        let date = time::format(at);
+        let [name, left_name, both_name] = names;
+        match self {
+            Times::Apart { now, stale } => {
+                let left = time::duration(at - now);
+                let left = if stale { left + " from now" } else { left };
+                row.insert(name.to_owned(), json!(date));
+                row.insert(left_name.to_owned(), json!(left));
+            }
+            Times::Together { now } => {
+                let left = time::duration(at - now);
+                row.insert(
+                    both_name.to_owned(),
+                    json!(format!("{date}, {left} from now")),
+                );
+            }
+        }
+    }
+}
+
+const UNTIL: [&str; 3] = ["until", "for", "until"];
+const RESETS: [&str; 3] = ["resets_at", "resets_in", "resets"];
+const RUNS_OUT: [&str; 3] = ["runs_out_at", "runs_out_in", "runs_out"];
+
+/// What is blocked. Without a window to tell by, an empty list would say
+/// that nothing is.
+fn blocks(scopes: &[Scope], assessed: &[Assessed], times: Times) -> Value {
+    if scopes.is_empty() {
+        return json!("unknown");
+    }
+    scopes
+        .iter()
+        .filter(|scope| scope.blocked)
+        .map(|scope| block(scope, assessed, times))
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// The models that can't be used, the exhausted window that keeps it so the
 /// longest, and when that ends.
-fn block(scope: &Scope, assessed: &[Assessed], until: impl Fn(i64) -> Value) -> Value {
+fn block(scope: &Scope, assessed: &[Assessed], times: Times) -> Value {
     let mut row = Map::new();
     // `scope` left agents waiting for every scope to clear. Each is a group
     // of models with limits of its own.
     row.insert("models".to_owned(), json!(scope.name));
-    let by = scope.blocked_by.map(|index| &assessed[index].window.id);
-    put(&mut row, "by", json!(by));
+    // The one that blocks each group is left to a result for one agent.
+    if let Times::Apart { .. } = times {
+        let by = scope.blocked_by.map(|index| &assessed[index].window.id);
+        put(&mut row, "by", json!(by));
+    }
     match scope.blocked_until {
-        Some(at) => {
-            row.insert("until".to_owned(), json!(time::format(at)));
-            row.insert("for".to_owned(), until(at));
-        }
+        Some(at) => times.put(&mut row, UNTIL, at),
         None => {
             row.insert("until".to_owned(), json!("unknown"));
         }
@@ -421,7 +584,8 @@ fn block(scope: &Scope, assessed: &[Assessed], until: impl Fn(i64) -> Value) -> 
     Value::Object(row)
 }
 
-fn window(a: &Assessed, until: impl Fn(i64) -> Value) -> Value {
+/// A window with its use, its resets, and when it is forecast to run out.
+fn brief_window(a: &Assessed, times: Times) -> Map<String, Value> {
     let mut row = Map::new();
     row.insert("window".to_owned(), json!(a.window.id));
     // `blocked` would read as this window's own block, lasting until its own
@@ -432,13 +596,21 @@ fn window(a: &Assessed, until: impl Fn(i64) -> Value) -> Value {
     };
     row.insert("verdict".to_owned(), json!(verdict));
     if a.pace.verdict == Verdict::Disabled {
-        return Value::Object(row);
+        return row;
     }
     row.insert("used_percent".to_owned(), percent(a.window.used_percent));
     if let Some(at) = a.window.resets_at {
-        row.insert("resets_at".to_owned(), json!(time::format(at)));
-        row.insert("resets_in".to_owned(), until(at));
+        times.put(&mut row, RESETS, at);
     }
+    if let Some(at) = a.pace.exhausts_at {
+        times.put(&mut row, RUNS_OUT, at);
+    }
+    row
+}
+
+/// `brief_window`, with the forecast and the rate that would last.
+fn window(a: &Assessed, times: Times) -> Value {
+    let mut row = brief_window(a, times);
     let paced = matches!(
         a.pace.verdict,
         Verdict::OverPace | Verdict::OnPace | Verdict::UnderPace
@@ -452,10 +624,6 @@ fn window(a: &Assessed, until: impl Fn(i64) -> Value) -> Value {
         }
         None => {}
     }
-    if let Some(at) = a.pace.exhausts_at {
-        row.insert("runs_out_at".to_owned(), json!(time::format(at)));
-        row.insert("runs_out_in".to_owned(), until(at));
-    }
     if a.pace.verdict == Verdict::OverPace {
         let safe = a.pace.safe_percent_per_hour;
         let safe = safe.map_or(Value::Null, safe_rate);
@@ -467,7 +635,6 @@ fn window(a: &Assessed, until: impl Fn(i64) -> Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::model::{Window, WindowKind, WindowState};
     use crate::testing::TempDir;
     use crate::tools::tests::{NOW, log_tools, tools};
@@ -512,68 +679,208 @@ mod tests {
     /// The README's budget of 500 tokens, for the definitions and for each
     /// result.
     const MOST_BYTES: usize = 1_500;
-    /// Results over the budget. Take one off when it fits, and add none.
-    const OVER_BUDGET: [&str; 6] = [
-        "current usage_limits all",
-        "current token_usage all session",
-        "current token_usage all window",
-        "stale usage_limits all",
-        "stale token_usage all session",
-        "stale token_usage all window",
-    ];
+    /// How many models and projects `plant_many` gives each agent.
+    const MANY: u64 = 12;
 
-    #[test]
-    fn every_result_fits_the_budget_unless_listed_as_over_it() {
-        let dir = TempDir::new("served-budget");
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-        let home = dir.copy(&std::path::Path::new(fixtures).join("logs/home"), "home");
-        let tools_at = |now: i64| {
-            Tools::new(Env {
-                home: Some(home.clone()),
-                xdg_cache_home: Some(dir.path().join("cache")),
-                fixtures: Some(dir.path().join("fixtures")),
-                claude_session_id: Some("planted-session-claude".to_owned()),
-                cwd: Some("/work/app".into()),
-                started: Some(NOW - 4800),
-                now: Some(now),
-                ..Env::default()
-            })
-        };
-        let fixture = |harness: Harness| format!("fixtures/{}.json", harness.name());
-        for harness in Harness::ALL {
-            let from = std::path::Path::new(fixtures).join(format!("{}.json", harness.name()));
-            dir.write(&fixture(harness), &std::fs::read_to_string(from).unwrap());
+    /// Adds logs to the fixtures in `home`, so that every agent has used
+    /// `MANY` models in as many projects, all in its latest session where one
+    /// can. Names and counts are as long as a month of heavy use makes them.
+    fn plant_many(dir: &TempDir) {
+        let at = "2026-11-23T13:30:00Z";
+        let model = |i: u64| format!("gemini-flash-orchestrator-{i}");
+        let project = |i: u64| format!("/srv/worktrees/agent-plus/{i}-antigravity-third-harness");
+        let (mut claude, mut droid, mut antigravity) = (vec![], vec![], vec![]);
+        for i in 0..MANY {
+            let (input, cached) = (1_365_266 + i, 2_594_804_912 - i * 100_000_000);
+            let (written, output, reasoning) = (75_622_875, 11_792_329, 5_981_846);
+            claude.push(json!({
+                "type": "assistant", "timestamp": at, "requestId": "many",
+                "sessionId": "planted-session-claude", "cwd": project(i),
+                "message": {"id": format!("many-{i}"), "model": model(i), "usage": {
+                    "input_tokens": input, "cache_read_input_tokens": cached,
+                    "cache_creation_input_tokens": written, "output_tokens": output,
+                    "output_tokens_details": {"thinking_tokens": reasoning}}}
+            }));
+            let session = format!("planted-many-{i}");
+            let start = json!({"type": "session_start", "id": session, "cwd": project(i)});
+            dir.write(
+                &format!("home/.factory/sessions/-many/{session}.jsonl"),
+                &start.to_string(),
+            );
+            let context = json!({
+                "inputTokens": input, "cacheReadInputTokens": cached,
+                "cachedTokensWritten": written, "outputTokens": output,
+                "reasoningTokens": reasoning, "upstreamResponseId": format!("many-{i}"),
+                "tags": {"sessionId": session, "modelId": model(i)}
+            });
+            droid.push(format!(
+                "[{at}] INFO: [Agent] Streaming result | Context: {context}"
+            ));
+            antigravity.push(json!({
+                "step_index": 100 + i, "source": "MODEL", "created_at": at, "model": model(i),
+                "input_tokens": input, "cache_read_tokens": cached, "output_tokens": output
+            }));
+            let meta = json!({
+                "id": session, "session_id": "planted-session-codex", "cwd": project(i)
+            });
+            let turn = json!({"model": model(i), "cwd": project(i)});
+            let usage = json!({
+                "input_tokens": input + cached + written, "cached_input_tokens": cached,
+                "cache_write_input_tokens": written, "output_tokens": output,
+                "reasoning_output_tokens": reasoning
+            });
+            let count = json!({"type": "token_count", "info": {
+                "total_token_usage": usage, "last_token_usage": usage}});
+            let rollout = [
+                ("session_meta", meta),
+                ("turn_context", turn),
+                ("event_msg", count),
+            ]
+            .map(|(kind, payload)| {
+                json!({"timestamp": at, "type": kind, "payload": payload}).to_string()
+            });
+            dir.write(
+                &format!("home/.codex/sessions/2026/11/23/rollout-{session}.jsonl"),
+                &rollout.join("\n"),
+            );
         }
-        let mut over = Vec::new();
-        let mut check = |age: &str, tools: &Tools| {
-            for harness in Harness::ALL.iter().map(|h| h.name()).chain([ALL]) {
-                let limits = json!({"harness": harness});
-                let mut calls = vec![(format!("{LIMITS} {harness}"), LIMITS, limits)];
-                let totals = json!({"harness": harness, "period": "30d"});
-                calls.push((format!("{TOKENS} {harness}"), TOKENS, totals));
-                for by in By::ALL.map(By::name) {
-                    let arguments = json!({"harness": harness, "period": "30d", "by": by});
-                    calls.push((format!("{TOKENS} {harness} {by}"), TOKENS, arguments));
-                }
-                for (name, tool, arguments) in calls {
-                    let (out, _) = ask(tools, tool, arguments);
-                    if out.to_string().len() > MOST_BYTES {
-                        over.push(format!("{age} {name}"));
-                    }
+        let lines = |rows: Vec<Value>| {
+            let rows: Vec<String> = rows.iter().map(Value::to_string).collect();
+            rows.join("\n")
+        };
+        let subagents = "home/.claude/projects/-work-app/planted-session-claude/subagents";
+        dir.write(&format!("{subagents}/agent-many.jsonl"), &lines(claude));
+        dir.write(
+            "home/.factory/logs/droid-log-single.log.many",
+            &droid.join("\n"),
+        );
+        let brain = "home/.gemini/antigravity-cli/brain/planted-conversation";
+        let transcript = format!("{brain}/.system_generated/logs/transcript_full.jsonl");
+        let own = std::fs::read_to_string(dir.path().join(&transcript)).unwrap();
+        let all = format!("{}\n{}", own.trim_end(), lines(antigravity));
+        dir.write(&transcript, &all);
+    }
+
+    /// Tools that read the fixtures and logs in `dir`.
+    fn budget_tools(dir: &TempDir, now: i64) -> Tools {
+        Tools::new(Env {
+            home: Some(dir.path().join("home")),
+            xdg_cache_home: Some(dir.path().join("cache")),
+            fixtures: Some(dir.path().join("fixtures")),
+            claude_session_id: Some("planted-session-claude".to_owned()),
+            cwd: Some("/work/app".into()),
+            started: Some(NOW - 4800),
+            now: Some(now),
+            ..Env::default()
+        })
+    }
+
+    /// Every kind of call the two tools take, for each agent and for all,
+    /// from each client that changes the answer.
+    fn every_result(tools: &Tools, mut check: impl FnMut(&str, &Value)) {
+        let codex = json!({"sessionId": "planted-session-codex"});
+        let clients = [
+            (None, Value::Null),
+            (Some("claude-code"), Value::Null),
+            (Some("codex-mcp-client"), codex),
+            (Some("droid"), Value::Null),
+        ];
+        for harness in Harness::ALL.iter().map(|h| h.name()).chain([ALL]) {
+            let mut calls = vec![
+                (LIMITS, json!({"harness": harness})),
+                (TOKENS, json!({"harness": harness, "period": "30d"})),
+            ];
+            for by in By::ALL.map(By::name) {
+                let arguments = json!({"harness": harness, "period": "30d", "by": by});
+                calls.push((TOKENS, arguments));
+            }
+            for (tool, arguments) in calls {
+                for (client, meta) in &clients {
+                    let result = tools.serve(tool, &arguments, *client, meta);
+                    let text = result["content"][0]["text"].as_str().unwrap();
+                    let name = format!("{tool} {arguments} for {client:?}");
+                    check(&name, &serde_json::from_str(text).unwrap());
                 }
             }
-        };
-        check("current", &tools_at(NOW));
-        for harness in Harness::ALL {
-            let expired = r#"{"to11y_unavailable": {"kind": "sign_in_expired"}}"#;
-            dir.write(&fixture(harness), expired);
         }
-        let later = tools_at(NOW + 3600);
-        let (out, _) = ask(&later, LIMITS, json!({"harness": ALL}));
-        let rows = out["harnesses"].as_array().unwrap();
-        assert!(rows.iter().all(|row| row["stale"].is_object()), "{out}");
-        check("stale", &later);
-        assert_eq!(over, OVER_BUDGET);
+    }
+
+    #[test]
+    fn every_result_fits_the_budget() {
+        let dir = TempDir::new("served-budget");
+        let fixtures = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"));
+        dir.copy(&fixtures.join("logs/home"), "home");
+        let set = |reading: &dyn Fn(&str) -> String| {
+            for harness in Harness::ALL {
+                let name = format!("{}.json", harness.name());
+                dir.write(&format!("fixtures/{name}"), &reading(&name));
+            }
+        };
+        let good = |name: &str| std::fs::read_to_string(fixtures.join(name)).unwrap();
+        let mut over = Vec::new();
+        for logs in ["few", "many"] {
+            if logs == "many" {
+                plant_many(&dir);
+            }
+            let mut check = |age: &str, tools: &Tools| {
+                every_result(tools, |name, out| {
+                    let size = out.to_string().len();
+                    if size > MOST_BYTES {
+                        over.push(format!("{size} bytes, {age}, {logs} models: {name}"));
+                    }
+                });
+            };
+            set(&good);
+            check("current", &budget_tools(&dir, NOW));
+            for why in [
+                json!({"kind": "sign_in_expired"}),
+                json!({"kind": "sign_in_refused",
+                       "detail": "Anthropic refused the stored sign-in (HTTP 401)."}),
+                json!({"kind": "keyring_missing"}),
+            ] {
+                set(&|_| json!({ "to11y_unavailable": why }).to_string());
+                let later = budget_tools(&dir, NOW + 3600);
+                let (out, _) = ask(&later, LIMITS, json!({"harness": ALL}));
+                let rows = out["harnesses"].as_array().unwrap();
+                assert!(rows.iter().all(|row| row["stale"].is_object()), "{out}");
+                check(why["kind"].as_str().unwrap(), &later);
+            }
+        }
+        assert!(over.is_empty(), "{over:#?}");
+    }
+
+    #[test]
+    fn small_models_and_projects_are_one_row_and_still_add_up() {
+        let dir = TempDir::new("served-many");
+        let fixtures = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"));
+        dir.copy(&fixtures.join("logs/home"), "home");
+        plant_many(&dir);
+        let tools = budget_tools(&dir, NOW);
+        for (by, key) in [("model", "models"), ("project", "projects")] {
+            let arguments = |harness: &str| json!({"harness": harness, "by": by});
+            let (all, _) = ask(&tools, TOKENS, arguments(ALL));
+            for (row, harness) in all["harnesses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(Harness::ALL)
+            {
+                if by == "project" && harness == Harness::Antigravity {
+                    continue;
+                }
+                let (one, _) = ask(&tools, TOKENS, arguments(harness.name()));
+                assert_eq!(row["total"], one["total"]);
+                for (out, listed) in [(row, 3), (&one, 5)] {
+                    let parts = out[key].as_array().unwrap();
+                    assert_eq!(parts.len(), listed + 1, "{out}");
+                    let others = parts[listed][by].as_str().unwrap();
+                    assert!(others.ends_with(" others"), "{others}");
+                    let sum: u64 = parts.iter().map(|p| p["total"].as_u64().unwrap()).sum();
+                    assert_eq!(json!(sum), out["total"]);
+                    assert_eq!(parts[0]["input"].is_u64(), listed == 5, "{out}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -659,7 +966,14 @@ mod tests {
         };
         let (assessed, scopes) = pace::assess(&[window], NOW);
         assert_eq!(
-            block(&scopes[0], &assessed, |_| Value::Null),
+            block(
+                &scopes[0],
+                &assessed,
+                Times::Apart {
+                    now: NOW,
+                    stale: false
+                }
+            ),
             json!({"models": "all", "by": "weekly", "until": "unknown"})
         );
     }
@@ -699,6 +1013,11 @@ mod tests {
             };
             let window = &row["windows"][0];
             assert_eq!(window["verdict"], "over_pace", "{out}");
+            if harness == "all" {
+                let both = "2026-11-28T01:31:53Z, 4d 11h from now";
+                assert_eq!(window["runs_out"], both);
+                continue;
+            }
             assert_eq!(window["runs_out_in"], "4d 11h");
             assert_eq!(window["runs_out_at"], "2026-11-28T01:31:53Z");
             assert_eq!(window["safe_percent_per_hour"], 0.071);
@@ -833,6 +1152,33 @@ mod tests {
         assert!(out["error"].as_str().unwrap().contains("Pass harness"));
     }
 
+    /// The rows of one agent's result as they are among every agent's: only
+    /// totals, and only the windows that are running.
+    fn brief(rows: &Value) -> Value {
+        let Some(rows) = rows.as_array() else {
+            return rows.clone();
+        };
+        rows.iter()
+            .filter(|row| row.get("state").is_none())
+            .map(|row| {
+                if row.get("note").is_some() {
+                    return json!({"window": row["window"], "tokens": "unknown"});
+                }
+                let mut row = row.clone();
+                if let Some(tokens) = row.get("tokens") {
+                    row["tokens"] = tokens["total"].clone();
+                    return row;
+                }
+                let split = ["input", "cache_read", "cache_write", "output", "reasoning"];
+                row.as_object_mut()
+                    .unwrap()
+                    .retain(|key, _| key != "requests" && !split.contains(&key.as_str()));
+                row
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
     #[test]
     fn every_breakdown_covers_every_agent() {
         let (_dir, tools) = log_tools();
@@ -843,7 +1189,7 @@ mod tests {
             assert_eq!(rows.len(), 4);
             for (row, harness) in rows.iter().zip(Harness::ALL) {
                 let key = match by {
-                    By::Session if harness == Harness::Droid => "tokens",
+                    By::Session if harness == Harness::Droid => "total",
                     By::Model | By::Session => "models",
                     By::Project => "projects",
                     By::Window => "windows",
@@ -854,7 +1200,7 @@ mod tests {
                     TOKENS,
                     json!({"harness": harness.name(), "by": by.name()}),
                 );
-                assert_eq!(row[key], own.0[key], "{harness:?} by {by:?}");
+                assert_eq!(row[key], brief(&own.0[key]), "{harness:?} by {by:?}");
                 assert!(!row[key].is_null(), "{harness:?} by {by:?}: {row}");
             }
         }
@@ -1327,12 +1673,25 @@ mod tests {
             assert_eq!(keys, ["blocked", "harness", "last_known", "stale"]);
             assert_eq!(row["blocked"], "unknown");
             assert_eq!(row["stale"]["reason"], "sign_in_expired");
-            assert!(row["stale"]["message"].is_string());
+            if harness == "all" {
+                let why = "The sign-in has expired. Using the agent renews it.";
+                assert_eq!(out["stale_reasons"], json!({"sign_in_expired": why}));
+            } else {
+                assert!(row["stale"]["message"].is_string());
+            }
             assert_eq!(row["stale"]["resets_passed"], "some");
             let last = &row["last_known"];
             assert_eq!(last["age"], "3h");
-            assert_eq!(last["blocked"][0]["until"], "2026-11-28T15:34:08Z");
-            assert_eq!(last["blocked"][0]["for"], "4d 22h from now");
+            if harness == "all" {
+                assert_eq!(
+                    last["blocked"],
+                    json!([{"models": "gemini",
+                            "until": "2026-11-28T15:34:08Z, 4d 22h from now"}])
+                );
+            } else {
+                assert_eq!(last["blocked"][0]["until"], "2026-11-28T15:34:08Z");
+                assert_eq!(last["blocked"][0]["for"], "4d 22h from now");
+            }
             for window in last["windows"].as_array().unwrap() {
                 let passed = window["window"] == "claude-and-gpt:5h";
                 assert_eq!(window["reset_passed"] == true, passed, "{window}");
@@ -1351,6 +1710,48 @@ mod tests {
         assert!(out.get("windows").is_none(), "{out}");
         assert_eq!(out["stale"]["reason"], "sign_in_expired");
         assert!(out["last_known"]["windows"].is_array());
+    }
+
+    /// A failure's own message is all there is to say about it, so it stays
+    /// with its row, and so does activity after the reading.
+    #[test]
+    fn a_stale_row_among_all_says_what_only_it_knows() {
+        let dir = TempDir::new("served-stale-row");
+        dir.write(
+            "fixtures/codex.json",
+            include_str!("../../tests/fixtures/codex.json"),
+        );
+        ask(
+            &budget_tools(&dir, NOW),
+            LIMITS,
+            json!({"harness": "codex"}),
+        );
+        let failed = "OpenAI answered the usage request with HTTP 500.";
+        let failure = json!({"to11y_unavailable": {"kind": "failed", "detail": failed}});
+        dir.write("fixtures/codex.json", &failure.to_string());
+        let stale = |at: i64| {
+            let tools = budget_tools(&dir, at);
+            let (out, _) = ask(&tools, LIMITS, json!({"harness": "all"}));
+            assert!(out.get("stale_reasons").is_none(), "{out}");
+            out["harnesses"][1]["stale"].clone()
+        };
+        let expected = json!({"reason": "failed", "message": failed});
+        assert_eq!(stale(NOW + 60), expected);
+        let used = json!({"input_tokens": 5});
+        let lines = [
+            json!({"timestamp": "2026-11-23T14:40:00Z", "type": "session_meta",
+                   "payload": {"id": "planted-later", "cwd": "/work/app"}}),
+            json!({"timestamp": "2026-11-23T14:40:10Z", "type": "event_msg", "payload": {
+                "type": "token_count",
+                "info": {"total_token_usage": used, "last_token_usage": used}}}),
+        ];
+        dir.write(
+            "home/.codex/sessions/2026/11/23/rollout-later.jsonl",
+            &lines.map(|line| line.to_string()).join("\n"),
+        );
+        let expected = json!({"reason": "failed", "message": failed,
+                              "local_activity_since": true});
+        assert_eq!(stale(NOW + 3600), expected);
     }
 
     /// Codex windows whose length is missing share the id `window`.

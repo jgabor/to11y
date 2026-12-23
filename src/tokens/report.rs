@@ -15,7 +15,7 @@ use crate::model::{Harness, Snapshot, Window, WindowState};
 use crate::providers::slug;
 use crate::time;
 
-/// How many projects a breakdown lists before folding the rest.
+/// How many projects a command lists before folding the rest.
 const TOP_PROJECTS: usize = 10;
 
 /// Said of a Droid session.
@@ -27,6 +27,34 @@ const RESUMED: &str = "A resumed session includes the history it copied.";
 const NO_PROJECTS: &str = "Antigravity's transcripts don't record the working directory.";
 /// Said of a limit window whose models aren't in the logs.
 const NO_MODEL: &str = "No model in the logs matched this limit's scope.";
+
+/// How much a row of `token_usage` says, so that a result stays small.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Detail {
+    /// Whether tokens are split into input, cache, and output, next to the
+    /// requests. A row without it has only totals.
+    split: bool,
+    /// How many models or projects are listed before the rest are folded.
+    listed: usize,
+}
+
+impl Detail {
+    /// For an agent asked about by name.
+    pub const ONE: Detail = Detail {
+        split: true,
+        listed: 5,
+    };
+
+    /// For one of several accounts in a result. The more there are, the
+    /// less each one lists, and a session also says how it was found.
+    pub fn among(accounts: usize, by: Option<By>) -> Detail {
+        let most = if by == Some(By::Session) { 2 } else { 3 };
+        Detail {
+            split: false,
+            listed: (12 / accounts.max(1)).clamp(1, most),
+        }
+    }
+}
 
 /// A tool's answer, and whether it is an error.
 pub type Answer = (Value, bool);
@@ -72,7 +100,9 @@ pub fn by_model(harness: Harness, env: &Env, now: i64, period: Period) -> Answer
 
 pub fn by_project(harness: Harness, env: &Env, now: i64, period: Period) -> Answer {
     with_scan(harness, env, now, period, |out, scan| {
-        let rows = rows(projects(&scan.events, env), "project", harness, tokens_json);
+        let mut groups = projects(&scan.events, env);
+        fold(&mut groups, TOP_PROJECTS);
+        let rows = rows(groups, "project", harness, tokens_json);
         out.insert("projects".to_owned(), rows);
         if harness == Harness::Antigravity {
             out.insert("note".to_owned(), json!(NO_PROJECTS));
@@ -367,9 +397,10 @@ pub fn usage(
     period: Period,
     by: Option<By>,
     codex_id: Option<&str>,
+    detail: Detail,
 ) -> Answer {
     if by == Some(By::Session) {
-        return session_usage(harness, env, now, codex_id);
+        return session_usage(harness, env, now, codex_id, detail);
     }
     let Some(found) = scan_period(harness, env, now, period) else {
         return unavailable(harness, env);
@@ -378,14 +409,14 @@ pub fn usage(
     let (tokens, requests) = sum(&found.events);
     if by == Some(By::Project) {
         out.insert("total".to_owned(), json!(tokens.total()));
-        let rows = rows(projects(&found.events, env), "project", harness, channels);
+        let rows = parts(projects(&found.events, env), "project", harness, detail);
         out.insert("projects".to_owned(), rows);
         if harness == Harness::Antigravity {
             out.insert("note".to_owned(), json!(NO_PROJECTS));
         }
     } else if by == Some(By::Model) {
         out.insert("total".to_owned(), json!(tokens.total()));
-        let rows = rows(models(&found.events), "model", harness, channels);
+        let rows = parts(models(&found.events), "model", harness, detail);
         out.insert("models".to_owned(), rows);
     } else {
         out.insert(
@@ -397,7 +428,13 @@ pub fn usage(
     (Value::Object(out), false)
 }
 
-fn session_usage(harness: Harness, env: &Env, now: i64, codex_id: Option<&str>) -> Answer {
+fn session_usage(
+    harness: Harness,
+    env: &Env,
+    now: i64,
+    codex_id: Option<&str>,
+    detail: Detail,
+) -> Answer {
     let found = match find_session(harness, env, codex_id) {
         Ok(found) => found,
         Err(message) => return no_session(harness, message),
@@ -410,7 +447,9 @@ fn session_usage(harness: Harness, env: &Env, now: i64, codex_id: Option<&str>) 
             let mut tokens = channels(harness, &total.tokens, 0);
             tokens.remove("requests");
             put(&mut out, "total", tokens.remove("total").into());
-            out.insert("tokens".to_owned(), tokens.into());
+            if detail.split {
+                out.insert("tokens".to_owned(), tokens.into());
+            }
             put(&mut out, "selected_model", json!(total.model));
             out.insert("note".to_owned(), json!(DROID_TOTAL));
         }
@@ -420,7 +459,7 @@ fn session_usage(harness: Harness, env: &Env, now: i64, codex_id: Option<&str>) 
                 out.insert("started".to_owned(), ago(now, first));
             }
             out.insert("total".to_owned(), json!(sum(&events).0.total()));
-            let rows = rows(models(&events), "model", harness, channels);
+            let rows = parts(models(&events), "model", harness, detail);
             out.insert("models".to_owned(), rows);
             if harness == Harness::ClaudeCode {
                 out.insert("note".to_owned(), json!(RESUMED));
@@ -441,21 +480,59 @@ pub fn window_usage(
     let windows: Vec<Value> = spent(harness, env, now, snapshot)
         .into_iter()
         .map(|spent| {
-            let mut row = Map::new();
-            row.insert("window".to_owned(), json!(spent.window.id));
             let Some(began) = spent.began else {
-                row.insert("state".to_owned(), json!(spent.window.state.name()));
-                return Value::Object(row);
+                let state = spent.window.state.name();
+                return json!({ "window": spent.window.id, "state": state });
             };
-            row.insert(
-                "used_percent".to_owned(),
-                crate::tools::percent(spent.window.used_percent),
-            );
-            row.insert("started".to_owned(), ago(now, began));
+            let mut row = running(&spent.window, now, began);
             spent.tokens.put(&mut row, harness, channels);
             Value::Object(row)
         })
         .collect();
+    windows_of(windows, harness, env)
+}
+
+/// `window_usage` for one of several accounts: only the windows that are
+/// running, with totals. One that no model in the logs matched is listed as
+/// unknown. Left out, it read as not running, and as 0 tokens.
+pub fn brief_window_usage(
+    harness: Harness,
+    env: &Env,
+    now: i64,
+    snapshot: &Snapshot,
+) -> Map<String, Value> {
+    let windows = spent(harness, env, now, snapshot)
+        .into_iter()
+        .filter_map(|spent| {
+            let mut row = running(&spent.window, now, spent.began?);
+            match spent.tokens {
+                Count::Used(tokens, _) => {
+                    row.insert("tokens".to_owned(), json!(tokens.total()));
+                }
+                Count::NoModel => {
+                    return Some(json!({ "window": spent.window.id, "tokens": "unknown" }));
+                }
+                Count::NoLogs => {}
+            }
+            Some(Value::Object(row))
+        })
+        .collect();
+    windows_of(windows, harness, env)
+}
+
+/// The start of a running window's row.
+fn running(window: &Window, now: i64, began: i64) -> Map<String, Value> {
+    let mut row = Map::new();
+    row.insert("window".to_owned(), json!(window.id));
+    row.insert(
+        "used_percent".to_owned(),
+        crate::tools::percent(window.used_percent),
+    );
+    row.insert("started".to_owned(), ago(now, began));
+    row
+}
+
+fn windows_of(windows: Vec<Value>, harness: Harness, env: &Env) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("windows".to_owned(), windows.into());
     if !has_logs(harness, env) {
@@ -709,24 +786,43 @@ fn models(events: &[Event]) -> Vec<Group> {
     grouped(events, |e| e.model.clone())
 }
 
-/// The projects with the most tokens, and the rest as one group.
 fn projects(events: &[Event], env: &Env) -> Vec<Group> {
-    let mut groups = grouped(events, |e| {
+    grouped(events, |e| {
         e.project
             .as_deref()
             .map_or("unknown".to_owned(), |p| project_name(p, env))
-    });
-    if groups.len() > TOP_PROJECTS {
-        let rest = groups.split_off(TOP_PROJECTS);
-        let mut other = Tokens::default();
-        let mut requests = 0;
-        for (_, tokens, count) in &rest {
-            other.add(tokens);
-            requests += count;
-        }
-        groups.push((format!("{} others", rest.len()), other, requests));
+    })
+}
+
+/// Makes one group of all but the first `listed`.
+fn fold(groups: &mut Vec<Group>, listed: usize) {
+    if groups.len() <= listed {
+        return;
+    }
+    let rest = groups.split_off(listed);
+    let mut other = Tokens::default();
+    let mut requests = 0;
+    for (_, tokens, count) in &rest {
+        other.add(tokens);
+        requests += count;
+    }
+    groups.push((format!("{} others", rest.len()), other, requests));
+}
+
+/// The rows of `token_usage` for each model or project. One more than
+/// `listed` is listed too, since folding it would save nothing.
+fn parts(mut groups: Vec<Group>, key: &str, harness: Harness, detail: Detail) -> Value {
+    if groups.len() > detail.listed + 1 {
+        fold(&mut groups, detail.listed);
+    }
+    if detail.split {
+        return rows(groups, key, harness, channels);
     }
     groups
+        .into_iter()
+        .map(|(name, tokens, _)| json!({ key: name, "total": tokens.total() }))
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// One row per group: its name under `key`, and its tokens as `fields`
