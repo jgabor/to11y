@@ -9,11 +9,10 @@
 //! and without a working directory. Some machines have older conversations
 //! only in encrypted or SQLite files, which to11y doesn't read.
 
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use super::pick::{Field, Node, pick};
-use super::{Event, FileInfo, Listing, Parsed, Tokens, count, has, key, lines, walk};
+use super::{Event, FileInfo, Lines, Listing, Parsed, Sources, Tokens, count, has, key, walk};
 use crate::env::Env;
 use crate::time;
 
@@ -84,16 +83,17 @@ const STEP: &[Field] = &[
     Field("output_tokens", &[]),
 ];
 
-pub fn parse(read: &mut dyn BufRead, path: &Path) -> Parsed {
-    let conversation = conversation(path).unwrap_or("").to_owned();
+pub fn parse(lines: Lines, path: &Path) -> Parsed {
+    let conversation = conversation(path).unwrap_or("");
+    let mut sources = Sources::default();
     let mut parsed = Parsed::default();
-    lines(read, |line| {
+    lines.each(|line| {
         if !has(line, b"\"input_tokens\"") {
             return;
         }
         match pick(line, STEP) {
             Ok(value) => {
-                if let Some(event) = read_step(&value, &conversation) {
+                if let Some(event) = read_step(&value, conversation, &mut sources) {
                     parsed.events.push(event);
                 } else {
                     parsed.skipped += 1;
@@ -105,14 +105,16 @@ pub fn parse(read: &mut dyn BufRead, path: &Path) -> Parsed {
     parsed
 }
 
-fn read_step(step: &Node, conversation: &str) -> Option<Event> {
+fn read_step(step: &Node, conversation: &str, sources: &mut Sources) -> Option<Event> {
     let at = time::parse(step["created_at"].as_str()?)?;
     let index = step["step_index"].as_u64()?.to_string();
     Some(Event {
         at,
-        model: step["model"].as_str().unwrap_or("unknown").to_owned(),
-        project: None,
-        session: conversation.to_owned(),
+        source: sources.share(
+            step["model"].as_str().unwrap_or("unknown"),
+            None,
+            conversation,
+        ),
         key: Some(key(&[conversation, &index])),
         tokens: Tokens {
             input: count(&step["input_tokens"]),
@@ -159,7 +161,11 @@ mod tests {
         assert_eq!(listing.files.len(), 2);
         let scan = scan_files(Harness::Antigravity, &listing.files);
         assert_eq!(scan.events.len(), 2);
-        assert!(scan.events.iter().all(|e| e.session == "c1" && e.at == NOW));
+        assert!(
+            scan.events
+                .iter()
+                .all(|e| e.source.session == "c1" && e.at == NOW)
+        );
         assert_eq!(scan.events[0].tokens.cache_read, 17_243);
         assert_eq!(latest_conversation(&env), Some(listing.roots[0].join("c1")));
     }
@@ -196,7 +202,11 @@ mod tests {
         let listing = files(&isolated);
         assert_eq!((listing.roots.len(), listing.files.len()), (1, 1));
         let scan = scan_files(Harness::Antigravity, &listing.files);
-        let sessions: Vec<&str> = scan.events.iter().map(|e| e.session.as_str()).collect();
+        let sessions: Vec<&str> = scan
+            .events
+            .iter()
+            .map(|e| e.source.session.as_str())
+            .collect();
         assert_eq!(sessions, ["t3c"]);
         assert_eq!(
             latest_conversation(&isolated),

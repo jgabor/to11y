@@ -269,7 +269,7 @@ fn codex_session(env: &Env) -> Option<Vec<Event>> {
         .filter(|f| f.mtime >= meta.started)
         .collect();
     let mut events = scan_files(Harness::Codex, &files).events;
-    events.retain(|e| e.session == meta.id);
+    events.retain(|e| e.source.session == meta.id);
     Some(events)
 }
 
@@ -333,7 +333,8 @@ fn spent(harness: Harness, env: &Env, now: i64, snapshot: &Snapshot) -> Vec<Spen
             let tokens = found.as_ref().map_or(Count::NoLogs, |found| {
                 let (tokens, requests) = sum(found.events.iter().filter(|e| {
                     began.is_some_and(|began| e.at >= began)
-                        && (all || best_scope(&e.model, &scopes) == Some(window.scope.as_str()))
+                        && (all
+                            || best_scope(&e.source.model, &scopes) == Some(window.scope.as_str()))
                 }));
                 if all || requests > 0 {
                     Count::Used(tokens, requests)
@@ -783,12 +784,13 @@ fn grouped(events: &[Event], group: impl Fn(&Event) -> String) -> Vec<Group> {
 }
 
 fn models(events: &[Event]) -> Vec<Group> {
-    grouped(events, |e| e.model.clone())
+    grouped(events, |e| e.source.model.clone())
 }
 
 fn projects(events: &[Event], env: &Env) -> Vec<Group> {
     grouped(events, |e| {
-        e.project
+        e.source
+            .project
             .as_deref()
             .map_or("unknown".to_owned(), |p| project_name(p, env))
     })
