@@ -10,11 +10,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
 use super::pick::{Field, pick};
-use super::{Event, Listing, Parsed, Tokens, count, has, key, lines, maybe_count, walk};
+use super::{
+    Event, Lines, Listing, Parsed, Source, Sources, Tokens, count, has, key, maybe_count, walk,
+};
 use crate::env::Env;
 use crate::time;
 
@@ -50,13 +53,14 @@ const CONTEXT: &[Field] = &[
     Field("reasoningTokens", &[]),
 ];
 
-pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
+pub fn parse(lines: Lines, _path: &Path) -> Parsed {
     let mut parsed = Parsed::default();
-    lines(read, |line| {
+    let mut sources = Sources::default();
+    lines.each(|line| {
         if !has(line, b"Streaming result") {
             return;
         }
-        match read_line(line) {
+        match read_line(line, &mut sources) {
             Some(event) => parsed.events.push(event),
             None => parsed.skipped += 1,
         }
@@ -64,7 +68,7 @@ pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
     parsed
 }
 
-fn read_line(line: &[u8]) -> Option<Event> {
+fn read_line(line: &[u8], sources: &mut Sources) -> Option<Event> {
     let start = memchr::memmem::find(line, MARKER)?;
     let stamp = std::str::from_utf8(line.get(1..start)?).ok()?;
     if line.first() != Some(&b'[') {
@@ -75,9 +79,11 @@ fn read_line(line: &[u8]) -> Option<Event> {
     let tags = &value["tags"];
     Some(Event {
         at,
-        model: tags["modelId"].as_str().unwrap_or("unknown").to_owned(),
-        project: None,
-        session: tags["sessionId"].as_str().unwrap_or("").to_owned(),
+        source: sources.share(
+            tags["modelId"].as_str().unwrap_or("unknown"),
+            None,
+            tags["sessionId"].as_str().unwrap_or(""),
+        ),
         key: value["upstreamResponseId"].as_str().map(|id| key(&[id])),
         tokens: Tokens {
             input: count(&value["inputTokens"]),
@@ -93,7 +99,7 @@ fn read_line(line: &[u8]) -> Option<Event> {
 /// `~/.factory/sessions/<dir>/<session>.jsonl`, whose first line is a
 /// `session_start` with the `cwd`.
 pub fn add_projects(env: &Env, events: &mut [Event]) {
-    let wanted: HashSet<&str> = events.iter().map(|e| e.session.as_str()).collect();
+    let wanted: HashSet<&str> = events.iter().map(|e| e.source.session.as_str()).collect();
     let mut cwds: HashMap<String, String> = HashMap::new();
     for (session, path) in transcripts(env) {
         if !wanted.contains(session.as_str()) || cwds.contains_key(&session) {
@@ -103,8 +109,18 @@ pub fn add_projects(env: &Env, events: &mut [Event]) {
             cwds.insert(session, cwd);
         }
     }
+    let mut filled: HashMap<Arc<Source>, Arc<Source>> = HashMap::new();
     for event in events {
-        event.project = cwds.get(&event.session).cloned();
+        let with_project = |source: &Arc<Source>| {
+            Arc::new(Source {
+                project: cwds.get(&source.session).cloned(),
+                ..Source::clone(source)
+            })
+        };
+        event.source = filled
+            .entry(event.source.clone())
+            .or_insert_with_key(with_project)
+            .clone();
     }
 }
 
@@ -212,8 +228,8 @@ mod tests {
         assert_eq!(parsed.events.len(), 1);
         let event = &parsed.events[0];
         assert_eq!(event.at, NOW);
-        assert_eq!(event.model, "claude-opus-5-5");
-        assert_eq!(event.session, "s1");
+        assert_eq!(event.source.model, "claude-opus-5-5");
+        assert_eq!(event.source.session, "s1");
         assert!(event.key.is_some());
         assert_eq!(
             event.tokens,
@@ -263,8 +279,8 @@ mod tests {
             parse_text(parse, &line("2026-11-23T14:31:10Z", "null", "s1"), "log").events;
         events.extend(parse_text(parse, &line("2026-11-23T14:31:10Z", "null", "s2"), "log").events);
         add_projects(&env, &mut events);
-        assert_eq!(events[0].project.as_deref(), Some("/home/u/git/app"));
-        assert_eq!(events[1].project, None);
+        assert_eq!(events[0].source.project.as_deref(), Some("/home/u/git/app"));
+        assert_eq!(events[1].source.project, None);
     }
 
     #[test]

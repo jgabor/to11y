@@ -72,7 +72,8 @@ fn latest_limits(path: &Path, now: i64) -> Option<(i64, Value)> {
         read.read_until(b'\n', &mut Vec::new()).ok()?;
     }
     let mut best: Option<(i64, Value)> = None;
-    tokens::lines(&mut read, |line| {
+    let mut buffer = Vec::new();
+    tokens::Lines::new(&mut read, &mut buffer).each(|line| {
         if !tokens::has(line, b"\"rate_limits\"") || !tokens::has(line, b"token_count") {
             return;
         }

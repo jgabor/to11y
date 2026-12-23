@@ -6,13 +6,14 @@
 //! `requestId` repeat with the same usage. Advisor calls are left out of the
 //! top-level usage and listed in `usage.iterations`.
 
-use std::io::BufRead;
 use std::path::Path;
 
 use serde_json::Value;
 
 use super::pick::{Field, Node, pick};
-use super::{Event, FileInfo, Listing, Parsed, Tokens, count, has, key, lines, maybe_count, walk};
+use super::{
+    Event, FileInfo, Lines, Listing, Parsed, Sources, Tokens, count, has, key, maybe_count, walk,
+};
 use crate::env::Env;
 use crate::time;
 
@@ -125,21 +126,22 @@ const ITERATION: &[Field] = &[
     Field("output_tokens", &[]),
 ];
 
-pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
+pub fn parse(lines: Lines, _path: &Path) -> Parsed {
     let mut parsed = Parsed::default();
-    lines(read, |line| {
+    let mut sources = Sources::default();
+    lines.each(|line| {
         if !has(line, br#""type":"assistant""#) {
             return;
         }
         match pick(line, LINE) {
-            Ok(value) => read_line(&value, &mut parsed.events),
+            Ok(value) => read_line(&value, &mut sources, &mut parsed.events),
             Err(_) => parsed.skipped += 1,
         }
     });
     parsed
 }
 
-fn read_line(line: &Node, events: &mut Vec<Event>) {
+fn read_line(line: &Node, sources: &mut Sources, events: &mut Vec<Event>) {
     // `user` lines carry a subagent's totals in `toolUseResult.usage`.
     // The subagent's own file counts those.
     if line["type"] != "assistant" {
@@ -158,11 +160,13 @@ fn read_line(line: &Node, events: &mut Vec<Event>) {
     };
     let id = message["id"].as_str();
     let request = line["requestId"].as_str().unwrap_or("");
-    let event = |model: &str, key: Option<u64>, tokens: Tokens| Event {
+    let mut event = |model: &str, key: Option<u64>, tokens: Tokens| Event {
         at,
-        model: model.to_owned(),
-        project: line["cwd"].as_str().map(str::to_owned),
-        session: line["sessionId"].as_str().unwrap_or("").to_owned(),
+        source: sources.share(
+            model,
+            line["cwd"].as_str(),
+            line["sessionId"].as_str().unwrap_or(""),
+        ),
         key,
         tokens,
     };
@@ -223,9 +227,9 @@ mod tests {
         assert_eq!(parsed.events.len(), 1);
         let event = &parsed.events[0];
         assert_eq!(event.at, NOW);
-        assert_eq!(event.model, "claude-opus-5-5");
-        assert_eq!(event.project.as_deref(), Some("/home/u/git/app"));
-        assert_eq!(event.session, "s1");
+        assert_eq!(event.source.model, "claude-opus-5-5");
+        assert_eq!(event.source.project.as_deref(), Some("/home/u/git/app"));
+        assert_eq!(event.source.session, "s1");
         assert_eq!(
             event.tokens,
             Tokens {
@@ -256,7 +260,7 @@ mod tests {
         let parsed = parse_text(parse, &line, "x.jsonl");
         assert_eq!(parsed.events.len(), 2);
         assert_eq!(parsed.events[0].tokens.input, 4);
-        assert_eq!(parsed.events[1].model, "claude-fable-5-2");
+        assert_eq!(parsed.events[1].source.model, "claude-fable-5-2");
         assert_eq!(parsed.events[1].tokens.input, 73_563);
         assert_ne!(parsed.events[0].key, parsed.events[1].key);
     }

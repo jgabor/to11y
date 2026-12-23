@@ -218,15 +218,16 @@ for a minute, or 5 minutes for Claude Code.
 | Metric | Budget | Measured |
 |---|---|---|
 | Tokens in the tool definitions, or in any one result | 500 | 300 in the definitions, up to 472 in a result |
-| Time for any answer, up to 7 days of logs | 500 ms | 386 ms for 3.2 GiB |
+| Time for any answer, up to 7 days of logs | 500 ms | 298 ms for 3.3 GiB |
 | Binary | 5 MB | 4.2 MB |
 | Memory when idle | 10 MB | 3.8 MB |
-| Peak memory | 64 MB | **94 MB** for 30 days, 10.4 GiB |
+| Peak memory | 64 MB | 43 MB for 30 days, 10.6 GiB |
 
 Bold is over budget. Measured on x86-64 Linux with the musl build. The time
 is for logs in the page cache, and leaves out waiting for providers and for
 `agy`. Memory when idle is after `usage_limits` for `all`, with connections to
-providers.
+providers. A build from `cargo install`, which uses glibc, peaks at 51 MB for
+the same 30 days.
 
 Tokens are counted with `o200k_base` on the committed fixtures, which have
 four agents with one account each, and with logs of 12 more models and

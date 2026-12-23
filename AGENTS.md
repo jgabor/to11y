@@ -24,9 +24,9 @@ budgets.
 | `src/http.rs` | HTTPS over HTTP/1.1 with rustls |
 | `src/dbus.rs` | The Secret Service lookup over D-Bus |
 | `src/base64.rs`, `src/time.rs` | Base64 decoding, RFC 3339 and durations |
-| `src/tokens/mod.rs` | `Tokens`, `Event`, `Period`, the parallel log scan and dedupe |
+| `src/tokens/mod.rs` | `Tokens`, `Event`, `Period`, `Lines`, the parallel log scan and dedupe |
 | `src/tokens/pick.rs` | Reads named fields from a line of JSON, almost without allocating |
-| `src/tokens/<harness>.rs` | One module per harness: `files(env)` and a pure `parse(reader, path)` |
+| `src/tokens/<harness>.rs` | One module per harness: `files(env)` and a pure `parse(lines, path)` |
 | `src/tokens/report.rs` | The JSON of each token command and of `token_usage`, project names, scope to model |
 | `src/env.rs` | The environment, read once at startup |
 | `tests/mcp.rs` | The built binary driven by rmcp's client and by raw transcripts |

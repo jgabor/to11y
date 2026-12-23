@@ -15,7 +15,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::pick::{Field, Node, pick};
-use super::{Event, FileInfo, Listing, Parsed, Tokens, count, has, key, lines, maybe_count, walk};
+use super::{
+    Event, FileInfo, Lines, Listing, Parsed, Sources, Tokens, count, has, key, maybe_count, walk,
+};
 use crate::env::Env;
 use crate::time;
 
@@ -199,10 +201,10 @@ fn read_meta(line: &Node) -> Option<Meta> {
 
 /// One rollout's events. A spawned subagent's events belong to the thread
 /// that spawned it, so a session's total includes its subagents.
-pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
+pub fn parse(lines: Lines, _path: &Path) -> Parsed {
     let mut state = State::default();
     let mut parsed = Parsed::default();
-    lines(read, |line| {
+    lines.each(|line| {
         if !(has(line, b"token_count")
             || has(line, b"token_usage_record")
             || has(line, b"turn_context")
@@ -221,6 +223,7 @@ pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
 #[derive(Default)]
 struct State {
     meta: Option<Meta>,
+    sources: Sources,
     model: Option<String>,
     total: Option<Tokens>,
     /// Set by the first `token_usage_record`.
@@ -297,16 +300,22 @@ impl State {
         copied
     }
 
-    fn push(&self, at_ms: Option<i64>, key: Option<u64>, tokens: Tokens, events: &mut Vec<Event>) {
+    fn push(
+        &mut self,
+        at_ms: Option<i64>,
+        key: Option<u64>,
+        tokens: Tokens,
+        events: &mut Vec<Event>,
+    ) {
         let Some(at_ms) = at_ms else { return };
         let meta = self.meta.as_ref();
         events.push(Event {
             at: at_ms.div_euclid(1000),
-            model: self.model.clone().unwrap_or_else(|| "unknown".to_owned()),
-            project: meta.and_then(|m| m.cwd.clone()),
-            session: meta
-                .map(|m| m.parent.clone().unwrap_or_else(|| m.id.clone()))
-                .unwrap_or_default(),
+            source: self.sources.share(
+                self.model.as_deref().unwrap_or("unknown"),
+                meta.and_then(|m| m.cwd.as_deref()),
+                meta.map_or("", |m| m.parent.as_deref().unwrap_or(&m.id)),
+            ),
             key,
             tokens,
         });
@@ -393,9 +402,9 @@ mod tests {
         ]);
         assert_eq!(parsed.events.len(), 2);
         let second = &parsed.events[1];
-        assert_eq!(second.model, "gpt-6.1-sol");
-        assert_eq!(second.session, "t1");
-        assert_eq!(second.project.as_deref(), Some("/home/u/git/app"));
+        assert_eq!(second.source.model, "gpt-6.1-sol");
+        assert_eq!(second.source.session, "t1");
+        assert_eq!(second.source.project.as_deref(), Some("/home/u/git/app"));
         assert_eq!(
             second.tokens,
             Tokens {
@@ -457,7 +466,10 @@ mod tests {
         ]);
         assert_eq!(parsed.events.len(), 1);
         assert_eq!(parsed.events[0].tokens.input, 100);
-        assert_eq!(parsed.events[0].project.as_deref(), Some("/home/u/git/app"));
+        assert_eq!(
+            parsed.events[0].source.project.as_deref(),
+            Some("/home/u/git/app")
+        );
     }
 
     #[test]
@@ -482,7 +494,7 @@ mod tests {
             meta_line("2026-11-23T10:00:00Z", spawn),
             count_line("2026-11-23T10:00:05Z", (100, 0, 10), (100, 0, 10)),
         ]);
-        assert_eq!(parsed.events[0].session, "root");
+        assert_eq!(parsed.events[0].source.session, "root");
     }
 
     #[test]
