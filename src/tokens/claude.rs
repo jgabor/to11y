@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::pick::{Field, Node, pick};
 use super::{Event, FileInfo, Listing, Parsed, Tokens, count, has, key, lines, maybe_count, walk};
 use crate::env::Env;
 use crate::time;
@@ -94,13 +95,43 @@ fn is_transcript(path: &Path) -> bool {
     super::named(path, ".jsonl")
 }
 
+/// What `read_line` reads.
+const LINE: &[Field] = &[
+    Field("type", &[]),
+    Field("timestamp", &[]),
+    Field("requestId", &[]),
+    Field("sessionId", &[]),
+    Field("cwd", &[]),
+    Field("advisorModel", &[]),
+    Field(
+        "message",
+        &[Field("id", &[]), Field("model", &[]), Field("usage", USAGE)],
+    ),
+];
+const USAGE: &[Field] = &[
+    Field("input_tokens", &[]),
+    Field("cache_read_input_tokens", &[]),
+    Field("cache_creation_input_tokens", &[]),
+    Field("output_tokens", &[]),
+    Field("output_tokens_details", &[Field("thinking_tokens", &[])]),
+    Field("iterations", ITERATION),
+];
+const ITERATION: &[Field] = &[
+    Field("type", &[]),
+    Field("model", &[]),
+    Field("input_tokens", &[]),
+    Field("cache_read_input_tokens", &[]),
+    Field("cache_creation_input_tokens", &[]),
+    Field("output_tokens", &[]),
+];
+
 pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
     let mut parsed = Parsed::default();
     lines(read, |line| {
         if !has(line, br#""type":"assistant""#) {
             return;
         }
-        match serde_json::from_slice::<Value>(line) {
+        match pick(line, LINE) {
             Ok(value) => read_line(&value, &mut parsed.events),
             Err(_) => parsed.skipped += 1,
         }
@@ -108,7 +139,7 @@ pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
     parsed
 }
 
-fn read_line(line: &Value, events: &mut Vec<Event>) {
+fn read_line(line: &Node, events: &mut Vec<Event>) {
     // `user` lines carry a subagent's totals in `toolUseResult.usage`.
     // The subagent's own file counts those.
     if line["type"] != "assistant" {
@@ -161,7 +192,7 @@ fn read_line(line: &Value, events: &mut Vec<Event>) {
     }
 }
 
-fn tokens(usage: &Value) -> Tokens {
+fn tokens(usage: &Node) -> Tokens {
     Tokens {
         input: count(&usage["input_tokens"]),
         cache_read: count(&usage["cache_read_input_tokens"]),

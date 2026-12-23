@@ -16,15 +16,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
-use serde_json::Value;
-
 use crate::env::Env;
 use crate::model::Harness;
+use pick::Node;
 
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod droid;
+mod pick;
 pub mod report;
 
 /// The most threads one scan uses.
@@ -338,15 +338,16 @@ pub fn has(line: &[u8], needle: &[u8]) -> bool {
 }
 
 /// A count field, missing or negative as zero.
-pub fn count(value: &Value) -> u64 {
-    value
-        .as_u64()
-        .or_else(|| value.as_f64().filter(|v| *v > 0.0).map(|v| v as u64))
-        .unwrap_or(0)
+fn count(value: &Node) -> u64 {
+    match value {
+        Node::Count(count) => *count,
+        Node::Number(number) if *number > 0.0 => *number as u64,
+        _ => 0,
+    }
 }
 
 /// A count field that may be missing.
-pub fn maybe_count(value: &Value) -> Option<u64> {
+fn maybe_count(value: &Node) -> Option<u64> {
     (!value.is_null()).then(|| count(value))
 }
 

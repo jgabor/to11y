@@ -22,8 +22,9 @@ graviola = "0.4"
 memchr = "2"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4"
-# Reads only two fields of Claude Code's large `.claude.json`, skipping the
-# rest. serde_json already brings it; no derive.
+# Reads only a few fields of large JSON, which are Claude Code's
+# `.claude.json` and every log line, skipping the rest. serde_json already
+# brings it; no derive.
 serde = "1"
 serde_json = "1"
 webpki-roots = "1"

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::pick::{Field, pick};
 use super::{Event, Listing, Parsed, Tokens, count, has, key, lines, maybe_count, walk};
 use crate::env::Env;
 use crate::time;
@@ -38,6 +39,17 @@ fn is_log(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with("droid-log-single.log"))
 }
 
+/// What `read_line` reads of a line's JSON.
+const CONTEXT: &[Field] = &[
+    Field("tags", &[Field("modelId", &[]), Field("sessionId", &[])]),
+    Field("upstreamResponseId", &[]),
+    Field("inputTokens", &[]),
+    Field("cacheReadInputTokens", &[]),
+    Field("cachedTokensWritten", &[]),
+    Field("outputTokens", &[]),
+    Field("reasoningTokens", &[]),
+];
+
 pub fn parse(read: &mut dyn BufRead, _path: &Path) -> Parsed {
     let mut parsed = Parsed::default();
     lines(read, |line| {
@@ -59,7 +71,7 @@ fn read_line(line: &[u8]) -> Option<Event> {
         return None;
     }
     let at = time::parse(stamp)?;
-    let value: Value = serde_json::from_slice(&line[start + MARKER.len()..]).ok()?;
+    let value = pick(&line[start + MARKER.len()..], CONTEXT).ok()?;
     let tags = &value["tags"];
     Some(Event {
         at,
@@ -129,6 +141,20 @@ pub struct SessionTotal {
     pub updated: i64,
 }
 
+/// What `latest_session` reads of a session's settings.
+const SETTINGS: &[Field] = &[
+    Field("model", &[]),
+    Field("inclusiveTokenUsage", USAGE),
+    Field("tokenUsage", USAGE),
+];
+const USAGE: &[Field] = &[
+    Field("inputTokens", &[]),
+    Field("cacheReadTokens", &[]),
+    Field("cacheCreationTokens", &[]),
+    Field("outputTokens", &[]),
+    Field("thinkingTokens", &[]),
+];
+
 /// The most recently updated Droid session's own total. Droid gives its MCP
 /// servers no session id, so this is the best match.
 pub fn latest_session(env: &Env) -> Option<SessionTotal> {
@@ -141,7 +167,8 @@ pub fn latest_session(env: &Env) -> Option<SessionTotal> {
         &mut files,
     );
     let latest = files.into_iter().max_by_key(|file| file.mtime)?;
-    let value: Value = serde_json::from_slice(&fs::read(&latest.path).ok()?).ok()?;
+    let text = fs::read(&latest.path).ok()?;
+    let value = pick(&text, SETTINGS).ok()?;
     let usage = if value["inclusiveTokenUsage"].is_object() {
         &value["inclusiveTokenUsage"]
     } else {

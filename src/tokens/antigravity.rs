@@ -12,8 +12,7 @@
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
-
+use super::pick::{Field, Node, pick};
 use super::{Event, FileInfo, Listing, Parsed, Tokens, count, has, key, lines, walk};
 use crate::env::Env;
 use crate::time;
@@ -75,6 +74,16 @@ pub fn latest_conversation(env: &Env) -> Option<PathBuf> {
     conversation_dir(&latest.path).map(Path::to_path_buf)
 }
 
+/// What `read_step` reads.
+const STEP: &[Field] = &[
+    Field("created_at", &[]),
+    Field("step_index", &[]),
+    Field("model", &[]),
+    Field("input_tokens", &[]),
+    Field("cache_read_tokens", &[]),
+    Field("output_tokens", &[]),
+];
+
 pub fn parse(read: &mut dyn BufRead, path: &Path) -> Parsed {
     let conversation = conversation(path).unwrap_or("").to_owned();
     let mut parsed = Parsed::default();
@@ -82,7 +91,7 @@ pub fn parse(read: &mut dyn BufRead, path: &Path) -> Parsed {
         if !has(line, b"\"input_tokens\"") {
             return;
         }
-        match serde_json::from_slice::<Value>(line) {
+        match pick(line, STEP) {
             Ok(value) => {
                 if let Some(event) = read_step(&value, &conversation) {
                     parsed.events.push(event);
@@ -96,7 +105,7 @@ pub fn parse(read: &mut dyn BufRead, path: &Path) -> Parsed {
     parsed
 }
 
-fn read_step(step: &Value, conversation: &str) -> Option<Event> {
+fn read_step(step: &Node, conversation: &str) -> Option<Event> {
     let at = time::parse(step["created_at"].as_str()?)?;
     let index = step["step_index"].as_u64()?.to_string();
     Some(Event {
